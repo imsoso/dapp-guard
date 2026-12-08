@@ -196,14 +196,26 @@ export async function inspectViewportLayout(
         }
       }
 
-      // Deduplicate wrapper ancestors that wrap a more specific overflowing descendant with the same right edge
-      const filteredCulprits = culpritCandidates.filter(
+      // Deduplicate ancestor/descendant pairs:
+      // 1) If a descendant overflows at least as far as its ancestor, the ancestor only wrapped it -> drop ancestor.
+      // 2) If an ancestor overflows strictly further than its descendant (e.g. a 438px bar with padded children),
+      //    the ancestor itself is the fixed-width root culprit -> drop the inner child.
+      const withoutWrappingAncestors = culpritCandidates.filter(
         (cand) =>
           !culpritCandidates.some(
             (other) =>
               other.el !== cand.el &&
               cand.el.contains(other.el) &&
               other.overflowPx >= cand.overflowPx - 1,
+          ),
+      );
+      const filteredCulprits = withoutWrappingAncestors.filter(
+        (cand) =>
+          !withoutWrappingAncestors.some(
+            (anc) =>
+              anc.el !== cand.el &&
+              anc.el.contains(cand.el) &&
+              anc.overflowPx > cand.overflowPx,
           ),
       );
       filteredCulprits.sort((a, b) => b.overflowPx - a.overflowPx);
