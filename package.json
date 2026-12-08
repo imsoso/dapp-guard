@@ -23,7 +23,7 @@
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:unit": "vitest run tests/redact.test.ts tests/config-scorer.test.ts tests/ai-reporters.test.ts"
+    "test:unit": "vitest run tests/redact.test.ts tests/config.test.ts tests/demo-server.test.ts"
   },
   "dependencies": {
     "commander": "^12.1.0",
