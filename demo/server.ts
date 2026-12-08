@@ -784,7 +784,12 @@ export async function handleAuxRequest(
     }
 
     const serializedPrompt = JSON.stringify(parsedBody.messages ?? []);
-    const isZh = serializedPrompt.includes('"lang":"zh"') || serializedPrompt.includes('"lang": "zh"');
+    const isZh =
+      serializedPrompt.includes('"lang":"zh"') ||
+      serializedPrompt.includes('"lang": "zh"') ||
+      serializedPrompt.includes('\\"lang\\":\\"zh\\"') ||
+      serializedPrompt.includes('\\"lang\\": \\"zh\\"') ||
+      serializedPrompt.includes('Simplified Chinese');
 
     const diagnosisContent = isZh
       ? {

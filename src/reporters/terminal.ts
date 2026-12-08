@@ -2,14 +2,26 @@ import pc from 'picocolors';
 import type { Language, TargetReport } from '../types.js';
 import { formatVerdictDisplay, getMessages } from '../utils/i18n.js';
 
+function charVisualWidth(ch: string): number {
+  const code = ch.codePointAt(0) ?? 0;
+  return code > 0x2e80 ? 2 : 1;
+}
+
 function padCell(text: string, width: number): string {
-  // Approximate visual width accounting for CJK full-width characters
+  // Compute full visual width first so exact-fit cells (e.g. "ISS-01" in width 6) never truncate
+  let totalVisLen = 0;
+  for (const ch of text) {
+    totalVisLen += charVisualWidth(ch);
+  }
+  if (totalVisLen <= width) {
+    return text + ' '.repeat(width - totalVisLen);
+  }
+
   let visLen = 0;
   let out = '';
   for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
-    const w = code > 0x2e80 ? 2 : 1;
-    if (visLen + w > width - 1 && text.length > 4) {
+    const w = charVisualWidth(ch);
+    if (visLen + w > width - 1) {
       out += '…';
       visLen += 1;
       break;

@@ -1,4 +1,5 @@
 import type { Page, Response } from 'playwright';
+import { evaluateInPage } from '../utils/page-eval.js';
 
 export interface WafDetectionResult {
   blocked: boolean;
@@ -38,7 +39,8 @@ export async function detectWafChallenge(
   }
 
   try {
-    const domProbe = await page.evaluate(
+    const domProbe = await evaluateInPage(
+      page,
       ({ selectors }) => {
         const title = (document.title ?? '').trim();
         const bodyText = (document.body?.innerText ?? '').trim();

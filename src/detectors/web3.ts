@@ -10,6 +10,7 @@ import type {
   WalletViewportProbe,
   Web3Config,
 } from '../types.js';
+import { evaluateInPage } from '../utils/page-eval.js';
 import { redactText, redactUrl } from '../utils/redact.js';
 
 /**
@@ -75,6 +76,7 @@ export interface PassiveRpcRecord {
 
 export class PassiveWeb3Aggregator {
   private readonly records: PassiveRpcRecord[] = [];
+  private readonly pendingResponses = new Set<Promise<void>>();
   private wsErrors = 0;
 
   attachToPage(page: Page): void {
@@ -115,7 +117,7 @@ export class PassiveWeb3Aggregator {
       }
     });
 
-    page.on('response', async (res) => {
+    page.on('response', (res) => {
       const req = res.request();
       if (handledRequests.has(req) || req.method() !== 'POST') return;
       const calls = parseJsonRpcRequestCalls(req.postData());
@@ -127,102 +129,117 @@ export class PassiveWeb3Aggregator {
       const redactedEndpoint = redactUrl(req.url());
       const httpStatus = res.status();
 
-      let bodyText = '';
-      try {
-        bodyText = await res.text();
-      } catch {
-        bodyText = '';
-      }
-
-      if (httpStatus >= 400) {
-        let errDetail = `HTTP ${httpStatus}`;
+      const task = (async () => {
+        let bodyText = '';
         try {
-          const parsedErr = JSON.parse(bodyText);
-          const firstErr = Array.isArray(parsedErr) ? parsedErr[0]?.error : parsedErr?.error;
-          if (firstErr?.code !== undefined) {
-            errDetail = `HTTP ${httpStatus} (RPC ${firstErr.code})`;
-          }
+          bodyText = await res.text();
         } catch {
-          // keep HTTP status
+          bodyText = '';
         }
-        for (const c of calls) {
-          this.records.push({
-            method: c.method,
-            redactedEndpoint,
-            ok: false,
-            latencyMs,
-            errorSummary: redactText(errDetail),
-          });
-        }
-        return;
-      }
 
-      let parsedRes: unknown;
-      try {
-        parsedRes = bodyText ? JSON.parse(bodyText) : null;
-      } catch {
-        for (const c of calls) {
-          this.records.push({
-            method: c.method,
-            redactedEndpoint,
-            ok: false,
-            latencyMs,
-            errorSummary: 'Invalid JSON-RPC response',
-          });
+        if (httpStatus >= 400) {
+          let errDetail = `HTTP ${httpStatus}`;
+          try {
+            const parsedErr = JSON.parse(bodyText);
+            const firstErr = Array.isArray(parsedErr) ? parsedErr[0]?.error : parsedErr?.error;
+            if (firstErr?.code !== undefined) {
+              errDetail = `HTTP ${httpStatus} (RPC ${firstErr.code})`;
+            }
+          } catch {
+            // keep HTTP status
+          }
+          for (const c of calls) {
+            this.records.push({
+              method: c.method,
+              redactedEndpoint,
+              ok: false,
+              latencyMs,
+              errorSummary: redactText(errDetail),
+            });
+          }
+          return;
         }
-        return;
-      }
 
-      if (Array.isArray(parsedRes)) {
-        const byId = new Map<unknown, Record<string, unknown>>();
-        for (const item of parsedRes) {
-          if (item && typeof item === 'object' && 'id' in item) {
-            byId.set((item as { id: unknown }).id, item as Record<string, unknown>);
+        let parsedRes: unknown;
+        try {
+          parsedRes = bodyText ? JSON.parse(bodyText) : null;
+        } catch {
+          for (const c of calls) {
+            this.records.push({
+              method: c.method,
+              redactedEndpoint,
+              ok: false,
+              latencyMs,
+              errorSummary: 'Invalid JSON-RPC response',
+            });
+          }
+          return;
+        }
+
+        if (Array.isArray(parsedRes)) {
+          const byId = new Map<unknown, Record<string, unknown>>();
+          for (const item of parsedRes) {
+            if (item && typeof item === 'object' && 'id' in item) {
+              byId.set((item as { id: unknown }).id, item as Record<string, unknown>);
+            }
+          }
+
+          calls.forEach((call, idx) => {
+            const matched =
+              (call.id !== undefined ? byId.get(call.id) : undefined) ??
+              (parsedRes[idx] as Record<string, unknown> | undefined);
+
+            const hasError = !matched || Boolean(matched.error) || !('result' in matched);
+            const errObj = matched?.error as { code?: number; message?: string } | undefined;
+            this.records.push({
+              method: call.method,
+              redactedEndpoint,
+              ok: !hasError,
+              latencyMs,
+              errorSummary: hasError
+                ? redactText(
+                    errObj?.code !== undefined
+                      ? `RPC ${errObj.code}: ${errObj.message ?? 'error'}`
+                      : 'Batch item error',
+                  )
+                : undefined,
+            });
+          });
+        } else {
+          const obj = parsedRes as Record<string, unknown> | null;
+          const hasError = !obj || Boolean(obj.error) || !('result' in obj);
+          const errObj = obj?.error as { code?: number; message?: string } | undefined;
+          for (const call of calls) {
+            this.records.push({
+              method: call.method,
+              redactedEndpoint,
+              ok: !hasError,
+              latencyMs,
+              errorSummary: hasError
+                ? redactText(
+                    errObj?.code !== undefined
+                      ? `RPC ${errObj.code}: ${errObj.message ?? 'error'}`
+                      : 'JSON-RPC error',
+                  )
+                : undefined,
+            });
           }
         }
+      })();
 
-        calls.forEach((call, idx) => {
-          const matched =
-            (call.id !== undefined ? byId.get(call.id) : undefined) ??
-            (parsedRes[idx] as Record<string, unknown> | undefined);
-
-          const hasError = !matched || Boolean(matched.error) || !('result' in matched);
-          const errObj = matched?.error as { code?: number; message?: string } | undefined;
-          this.records.push({
-            method: call.method,
-            redactedEndpoint,
-            ok: !hasError,
-            latencyMs,
-            errorSummary: hasError
-              ? redactText(
-                  errObj?.code !== undefined
-                    ? `RPC ${errObj.code}: ${errObj.message ?? 'error'}`
-                    : 'Batch item error',
-                )
-              : undefined,
-          });
-        });
-      } else {
-        const obj = parsedRes as Record<string, unknown> | null;
-        const hasError = !obj || Boolean(obj.error) || !('result' in obj);
-        const errObj = obj?.error as { code?: number; message?: string } | undefined;
-        for (const call of calls) {
-          this.records.push({
-            method: call.method,
-            redactedEndpoint,
-            ok: !hasError,
-            latencyMs,
-            errorSummary: hasError
-              ? redactText(
-                  errObj?.code !== undefined
-                    ? `RPC ${errObj.code}: ${errObj.message ?? 'error'}`
-                    : 'JSON-RPC error',
-                )
-              : undefined,
-          });
-        }
-      }
+      this.pendingResponses.add(task);
+      void task.finally(() => {
+        this.pendingResponses.delete(task);
+      });
     });
+  }
+
+  async flush(timeoutMs = 300): Promise<void> {
+    if (this.pendingResponses.size === 0) return;
+    await Promise.race([
+      Promise.allSettled([...this.pendingResponses]),
+      new Promise<void>((r) => setTimeout(r, timeoutMs)),
+    ]);
   }
 
   summarize(): { groups: InterceptedRpcGroup[]; wsErrorCount: number } {
@@ -531,56 +548,110 @@ async function findVisibleWalletTrigger(
     return null;
   }
 
-  // Heuristic match across visible buttons / role=button
-  const matchedSelector = await page
-    .evaluate(
-      ({ matchSource, excludeSource }) => {
-        const matchRe = new RegExp(matchSource, 'i');
-        const excludeRe = new RegExp(excludeSource, 'i');
-        const candidates = document.querySelectorAll(
-          'button, [role="button"], a[class*="btn"], a[class*="connect"]',
-        );
-        let idx = 0;
-        for (const el of candidates) {
-          const st = window.getComputedStyle(el);
-          const rect = el.getBoundingClientRect();
-          if (
-            st.display === 'none' ||
-            st.visibility === 'hidden' ||
-            rect.width < 12 ||
-            rect.height < 12
-          ) {
-            continue;
-          }
-          const label = [
-            el.textContent ?? '',
-            el.getAttribute('aria-label') ?? '',
-            el.getAttribute('data-testid') ?? '',
-          ].join(' ');
-          if (matchRe.test(label) && !excludeRe.test(label)) {
-            const attrName = `data-preflight-wallet-idx`;
-            const val = String(++idx);
-            el.setAttribute(attrName, val);
-            const testId = el.getAttribute('data-testid');
-            return {
-              query: `[${attrName}="${val}"]`,
-              desc: testId ? `[data-testid='${testId}']` : (el.textContent ?? 'Connect Wallet').trim(),
-            };
+  // Heuristic match across visible buttons / role=button / Web3Modal & AppKit custom elements (including Shadow DOM)
+  const matchedTrigger = await evaluateInPage(
+    page,
+    ({ matchSource, excludeSource }) => {
+      const matchRe = new RegExp(matchSource, 'i');
+      const excludeRe = new RegExp(excludeSource, 'i');
+
+      function getParentAcrossShadow(node: Element): Element | null {
+        if (node.parentElement) return node.parentElement;
+        const root = node.getRootNode();
+        return root instanceof ShadowRoot ? root.host : null;
+      }
+
+      function collectWalletCandidates(root: Document | ShadowRoot): Element[] {
+        const list: Element[] = [];
+        const sel =
+          'w3m-button, w3m-connect-button, appkit-button, appkit-connect-button, button, [role="button"], a[class*="btn"], a[class*="connect"]';
+        for (const n of root.querySelectorAll(sel)) {
+          list.push(n);
+        }
+        for (const host of root.querySelectorAll('*')) {
+          if (host.shadowRoot) {
+            list.push(...collectWalletCandidates(host.shadowRoot));
           }
         }
-        return null;
-      },
-      {
-        matchSource: HEURISTIC_WALLET_TEXT_RE.source,
-        excludeSource: DISCONNECT_TEXT_RE.source,
-      },
-    )
-    .catch(() => null);
+        return list;
+      }
 
-  if (!matchedSelector) return null;
-  const loc = page.locator(matchedSelector.query).first();
+      const candidates = collectWalletCandidates(document);
+      for (const el of candidates) {
+        const st = window.getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        if (
+          (el as HTMLButtonElement).disabled ||
+          el.getAttribute('aria-disabled') === 'true' ||
+          st.pointerEvents === 'none' ||
+          st.display === 'none' ||
+          st.visibility === 'hidden' ||
+          rect.width < 12 ||
+          rect.height < 12
+        ) {
+          continue;
+        }
+        let hiddenByAncestor = false;
+        let cur: Element | null = el;
+        while (cur && cur !== document.documentElement) {
+          if (
+            cur.hasAttribute('hidden') ||
+            cur.hasAttribute('inert') ||
+            cur.getAttribute('aria-hidden') === 'true'
+          ) {
+            hiddenByAncestor = true;
+            break;
+          }
+          const cst = window.getComputedStyle(cur);
+          if (
+            cst.display === 'none' ||
+            cst.visibility === 'hidden' ||
+            parseFloat(cst.opacity || '1') <= 0.05
+          ) {
+            hiddenByAncestor = true;
+            break;
+          }
+          cur = getParentAcrossShadow(cur);
+        }
+        if (hiddenByAncestor) continue;
+
+        const tag = el.tagName.toLowerCase();
+        const isWebComponentWalletBtn =
+          tag === 'w3m-button' ||
+          tag === 'w3m-connect-button' ||
+          tag === 'appkit-button' ||
+          tag === 'appkit-connect-button';
+
+        const label = [
+          el.textContent ?? '',
+          el.getAttribute('aria-label') ?? '',
+          el.getAttribute('data-testid') ?? '',
+          el.getAttribute('label') ?? '',
+        ].join(' ');
+
+        if ((isWebComponentWalletBtn || matchRe.test(label)) && !excludeRe.test(label)) {
+          const attrName = 'data-preflight-wallet-idx';
+          el.setAttribute(attrName, '1');
+          const testId = el.getAttribute('data-testid');
+          const cleanText = (el.textContent ?? el.getAttribute('label') ?? tag).replace(/\s+/g, ' ').trim();
+          return {
+            query: `[${attrName}="1"]`,
+            desc: testId ? `[data-testid='${testId}']` : cleanText || 'Connect Wallet',
+          };
+        }
+      }
+      return null;
+    },
+    {
+      matchSource: HEURISTIC_WALLET_TEXT_RE.source,
+      excludeSource: DISCONNECT_TEXT_RE.source,
+    },
+  ).catch(() => null);
+
+  if (!matchedTrigger) return null;
+  const loc = page.locator(matchedTrigger.query).first();
   if (await loc.isVisible().catch(() => false)) {
-    return { locator: loc, selectorDesc: matchedSelector.desc };
+    return { locator: loc, selectorDesc: matchedTrigger.desc };
   }
   return null;
 }
@@ -589,8 +660,9 @@ async function detectVisibleWalletModal(
   page: Page,
   modalSelectors: string[],
 ): Promise<string | null> {
-  return page
-    .evaluate((selectors) => {
+  return evaluateInPage(
+    page,
+    (selectors) => {
       for (const sel of selectors) {
         let nodes: NodeListOf<Element>;
         try {

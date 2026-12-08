@@ -21,6 +21,8 @@ export const DEFAULT_WALLET_MODAL_SELECTORS = [
   '[data-rk]',
   'w3m-modal',
   'wcm-modal',
+  'appkit-modal',
+  'onboard-v2',
   '[data-testid="rk-connect-modal"]',
   '[role="dialog"]',
   '[aria-modal="true"]',

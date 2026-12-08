@@ -191,6 +191,23 @@ export async function inspectTarget(
           };
         }
 
+        if (
+          mainResp &&
+          (mainResp.status() === 404 || mainResp.status() === 410 || mainResp.status() >= 500)
+        ) {
+          runtime.pauseCollection();
+          return {
+            config: vp,
+            context,
+            page,
+            runtime,
+            status: 'error',
+            statusReason: `Main document returned HTTP ${mainResp.status()}`,
+            loadTimeMs,
+            extractedLinks: [],
+          };
+        }
+
         return {
           config: vp,
           context,
@@ -316,6 +333,7 @@ export async function inspectTarget(
 
     let web3Result: Web3ProbeResult | undefined;
     if (target.web3.enabled) {
+      await passiveWeb3.flush();
       const passiveSummary = passiveWeb3.summarize();
       web3Result = {
         activeRpcs,

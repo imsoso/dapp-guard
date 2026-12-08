@@ -2,6 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Page } from 'playwright';
 import type { BoundingBox, Language } from '../types.js';
+import { evaluateInPage } from '../utils/page-eval.js';
 import { redactUrl } from '../utils/redact.js';
 
 export interface OverflowCulprit {
@@ -57,26 +58,60 @@ export interface LayoutInspectOptions {
   captureScreenshots?: boolean;
 }
 
+async function captureViewportJpegResilient(
+  page: Page,
+  quality: number,
+): Promise<Buffer | undefined> {
+  try {
+    return await page.screenshot({
+      type: 'jpeg',
+      quality,
+      fullPage: false,
+      animations: 'disabled',
+      timeout: 1100,
+    });
+  } catch {
+    // Fallback to raw CDP captureScreenshot when Playwright's font-ready barrier stalls on slow third-party web fonts
+    try {
+      const cdp = await page.context().newCDPSession(page);
+      try {
+        const res = (await cdp.send('Page.captureScreenshot', {
+          format: 'jpeg',
+          quality,
+          captureBeyondViewport: false,
+        })) as { data: string };
+        return Buffer.from(res.data, 'base64');
+      } finally {
+        await cdp.detach().catch(() => {});
+      }
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 export async function inspectViewportLayout(
   page: Page,
   options: LayoutInspectOptions,
 ): Promise<LayoutInspectionResult> {
   // Brief gentle scroll warmup to trigger first-screen lazy observers, then snap back to top
-  await page
-    .evaluate(async () => {
-      const targetY = Math.min(Math.round(window.innerHeight * 0.5), 420);
-      if (document.documentElement.scrollHeight > window.innerHeight + 20) {
-        window.scrollTo(0, targetY);
-        await new Promise((r) => setTimeout(r, 90));
-        window.scrollTo(0, 0);
-        await new Promise((r) => setTimeout(r, 50));
-      } else {
-        window.scrollTo(0, 0);
-      }
-    })
-    .catch(() => {});
+  await evaluateInPage(page, async () => {
+    const targetY = Math.min(Math.round(window.innerHeight * 0.5), 420);
+    if (document.documentElement.scrollHeight > window.innerHeight + 20) {
+      window.scrollTo(0, targetY);
+      await new Promise((r) => setTimeout(r, 90));
+      window.scrollTo(0, 0);
+      await new Promise((r) => setTimeout(r, 60));
+    } else {
+      window.scrollTo(0, 0);
+    }
+  }).catch(() => {});
 
-  const rawAnalysis = await page.evaluate(
+  // Pass 1 (strictly at scrollY = 0, no below-the-fold scrolling):
+  // Evaluates blank state, horizontal overflow, broken images, and FIRST-FOLD CTA occlusions
+  // so clean/annotated first-fold screenshots never suffer scroll-triggered hero fade-outs.
+  const firstPass = await evaluateInPage(
+    page,
     ({ criticalSelectors }) => {
       function describeElement(el: Element): string {
         const tag = el.tagName.toLowerCase();
@@ -96,12 +131,130 @@ export async function inspectViewportLayout(
         return tag;
       }
 
-      function toBox(rect: DOMRect): { x: number; y: number; width: number; height: number } {
+      function toBox(rect: { left: number; top: number; width: number; height: number }): {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+      } {
         return {
           x: Math.round(rect.left),
           y: Math.round(rect.top),
           width: Math.round(rect.width),
           height: Math.round(rect.height),
+        };
+      }
+
+      function getParentAcrossShadow(node: Element): Element | null {
+        if (node.parentElement) return node.parentElement;
+        const root = node.getRootNode();
+        return root instanceof ShadowRoot ? root.host : null;
+      }
+
+      function isInsideDecorativeIllustration(el: Element): boolean {
+        let cur: Element | null = getParentAcrossShadow(el);
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          const role = cur.getAttribute('role');
+          if (role === 'presentation' || role === 'img') return true;
+          const cls = typeof cur.className === 'string' ? cur.className : '';
+          if (/(?:^|[\s_-])(illustration|mockup|demo-stage)(?:$|[\s_-])/i.test(cls)) {
+            return true;
+          }
+          cur = getParentAcrossShadow(cur);
+        }
+        return false;
+      }
+
+      /**
+       * Checks whether a CTA is effectively visible and interactive to a real user by walking
+       * its full ancestor chain (catching ancestor opacity:0, pointer-events:none, aria-hidden,
+       * inert, [hidden], and zero-area overflow:hidden/clip collapsed containers).
+       */
+      function getEffectiveVisibleRect(btn: Element): {
+        visible: boolean;
+        left: number;
+        top: number;
+        right: number;
+        bottom: number;
+        width: number;
+        height: number;
+      } {
+        const selfStyle = window.getComputedStyle(btn);
+        const rawRect = btn.getBoundingClientRect();
+        const empty = {
+          visible: false,
+          left: rawRect.left,
+          top: rawRect.top,
+          right: rawRect.right,
+          bottom: rawRect.bottom,
+          width: 0,
+          height: 0,
+        };
+
+        if (
+          (btn as HTMLButtonElement).disabled ||
+          btn.getAttribute('aria-disabled') === 'true' ||
+          selfStyle.pointerEvents === 'none' ||
+          rawRect.width < 8 ||
+          rawRect.height < 8
+        ) {
+          return empty;
+        }
+
+        let visLeft = rawRect.left;
+        let visTop = rawRect.top;
+        let visRight = rawRect.right;
+        let visBottom = rawRect.bottom;
+
+        let curr: Element | null = btn;
+        while (curr && curr !== document.documentElement) {
+          if (
+            curr.hasAttribute('hidden') ||
+            curr.hasAttribute('inert') ||
+            curr.getAttribute('aria-hidden') === 'true'
+          ) {
+            return empty;
+          }
+          const st = window.getComputedStyle(curr);
+          if (
+            st.display === 'none' ||
+            st.visibility === 'hidden' ||
+            st.visibility === 'collapse' ||
+            parseFloat(st.opacity || '1') <= 0.05
+          ) {
+            return empty;
+          }
+
+          if (curr !== btn && curr !== document.body) {
+            const cRect = curr.getBoundingClientRect();
+            if (/(hidden|clip|scroll|auto)/.test(st.overflowX)) {
+              visLeft = Math.max(visLeft, cRect.left);
+              visRight = Math.min(visRight, cRect.right);
+            }
+            if (/(hidden|clip|scroll|auto)/.test(st.overflowY)) {
+              visTop = Math.max(visTop, cRect.top);
+              visBottom = Math.min(visBottom, cRect.bottom);
+            }
+            if (visRight - visLeft < 8 || visBottom - visTop < 8) {
+              return empty;
+            }
+          }
+
+          curr = getParentAcrossShadow(curr);
+        }
+
+        const width = visRight - visLeft;
+        const height = visBottom - visTop;
+        if (width < 8 || height < 8) return empty;
+
+        return {
+          visible: true,
+          left: visLeft,
+          top: visTop,
+          right: visRight,
+          bottom: visBottom,
+          width,
+          height,
         };
       }
 
@@ -196,10 +349,6 @@ export async function inspectViewportLayout(
         }
       }
 
-      // Deduplicate ancestor/descendant pairs:
-      // 1) If a descendant overflows at least as far as its ancestor, the ancestor only wrapped it -> drop ancestor.
-      // 2) If an ancestor overflows strictly further than its descendant (e.g. a 438px bar with padded children),
-      //    the ancestor itself is the fixed-width root culprit -> drop the inner child.
       const withoutWrappingAncestors = culpritCandidates.filter(
         (cand) =>
           !culpritCandidates.some(
@@ -228,7 +377,7 @@ export async function inspectViewportLayout(
       }));
       const overflowUsedFallback = overflowTriggered && overflowCulprits.length === 0;
 
-      // 3. CTA occlusion detection (5-point 20%-inset sampling + recursive Shadow DOM piercing)
+      // 3. CTA discovery + FIRST-FOLD 5-point occlusion sampling (without scrolling page)
       function collectCtasWithShadow(root: Document | ShadowRoot): Element[] {
         const collected: Element[] = [];
         const selector =
@@ -245,7 +394,6 @@ export async function inspectViewportLayout(
       }
 
       function querySelectorSupported(sel: string): Element[] {
-        // Basic CSS selector query; Playwright pseudo selectors like :has-text(...) handled below
         const hasTextMatch = sel.match(/^([a-zA-Z0-9._#[\]='"-]*):has-text\(['"](.+)['"]\)$/);
         if (hasTextMatch) {
           const baseSel = hasTextMatch[1] || '*';
@@ -261,13 +409,18 @@ export async function inspectViewportLayout(
         }
       }
 
-      const candidateSet = new Set<Element>();
+      const explicitSet = new Set<Element>();
       for (const crit of criticalSelectors) {
         for (const matched of querySelectorSupported(crit)) {
-          candidateSet.add(matched);
+          explicitSet.add(matched);
         }
       }
+
+      const candidateSet = new Set<Element>(explicitSet);
       for (const heuristic of collectCtasWithShadow(document)) {
+        if (!explicitSet.has(heuristic) && isInsideDecorativeIllustration(heuristic)) {
+          continue;
+        }
         candidateSet.add(heuristic);
       }
 
@@ -286,7 +439,6 @@ export async function inspectViewportLayout(
       function isRelatedNode(target: Element, hit: Element | null): boolean {
         if (!hit) return false;
         if (hit === target || target.contains(hit) || hit.contains(target)) return true;
-        // Walk across ShadowRoot host boundaries from hit upward
         let curr: Node | null = hit;
         while (curr) {
           if (curr === target) return true;
@@ -311,39 +463,37 @@ export async function inspectViewportLayout(
         inFirstFold: boolean;
         boundingBox: { x: number; y: number; width: number; height: number };
       }> = [];
+      let belowFoldIdx = 0;
 
       for (const btn of candidateSet) {
         const sel = describeElement(btn);
-        const st = window.getComputedStyle(btn);
-        const initialRect = btn.getBoundingClientRect();
-        if (
-          st.display === 'none' ||
-          st.visibility === 'hidden' ||
-          parseFloat(st.opacity || '1') === 0 ||
-          initialRect.width < 8 ||
-          initialRect.height < 8
-        ) {
+        const vis = getEffectiveVisibleRect(btn);
+        if (!vis.visible) {
           skippedCtas.push(sel);
           continue;
         }
 
         const originallyInFirstFold =
-          initialRect.top >= 0 &&
-          initialRect.bottom <= vh &&
-          initialRect.left >= 0 &&
-          initialRect.right <= vw;
+          vis.top >= 0 &&
+          vis.bottom <= vh &&
+          vis.left >= 0 &&
+          vis.right <= vw;
 
         if (!originallyInFirstFold) {
-          btn.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior });
+          // Cap below-the-fold heuristic checks to 24 (always keeping 100% of explicit criticalSelectors)
+          if (explicitSet.has(btn) || belowFoldIdx < 24) {
+            belowFoldIdx++;
+            btn.setAttribute('data-preflight-bf-cta', String(belowFoldIdx));
+          }
+          continue;
         }
 
-        const rect = btn.getBoundingClientRect();
-        const x1 = rect.left + rect.width * 0.2;
-        const x2 = rect.left + rect.width * 0.8;
-        const xc = rect.left + rect.width * 0.5;
-        const y1 = rect.top + rect.height * 0.2;
-        const y2 = rect.top + rect.height * 0.8;
-        const yc = rect.top + rect.height * 0.5;
+        const x1 = vis.left + vis.width * 0.2;
+        const x2 = vis.left + vis.width * 0.8;
+        const xc = vis.left + vis.width * 0.5;
+        const y1 = vis.top + vis.height * 0.2;
+        const y2 = vis.top + vis.height * 0.8;
+        const yc = vis.top + vis.height * 0.5;
 
         const points = [
           { x: x1, y: y1, isCenter: false },
@@ -386,18 +536,12 @@ export async function inspectViewportLayout(
               occludedPoints,
               totalPoints: points.length,
               occlusionRatio: `${pct}% (${occludedPoints}/${points.length})`,
-              inFirstFold: originallyInFirstFold,
-              boundingBox: toBox(originallyInFirstFold ? rect : initialRect),
+              inFirstFold: true,
+              boundingBox: toBox(vis),
             });
           }
         }
-
-        if (!originallyInFirstFold) {
-          window.scrollTo(0, 0);
-        }
       }
-
-      window.scrollTo(0, 0);
 
       // 4. Broken image detection
       const brokenImages: Array<{
@@ -439,12 +583,13 @@ export async function inspectViewportLayout(
         occludedCtas,
         skippedCtas,
         brokenImages,
+        belowFoldCount: belowFoldIdx,
       };
     },
     { criticalSelectors: options.criticalSelectors ?? [] },
   );
 
-  const brokenImages: BrokenImageItem[] = rawAnalysis.brokenImages.map((b) => ({
+  const brokenImages: BrokenImageItem[] = firstPass.brokenImages.map((b) => ({
     selector: b.selector,
     redactedSrc: redactUrl(b.rawSrc),
     inFirstFold: b.inFirstFold,
@@ -456,15 +601,12 @@ export async function inspectViewportLayout(
   let screenshotCleanFile: string | undefined;
   let screenshotAnnotatedFile: string | undefined;
 
+  // Capture first-fold screenshots BEFORE scrolling down to below-the-fold CTAs
   if (options.captureScreenshots !== false) {
-    cleanScreenshotBuffer = await page.screenshot({
-      type: 'jpeg',
-      quality: 72,
-      fullPage: false,
-    });
+    cleanScreenshotBuffer = await captureViewportJpegResilient(page, 72);
 
     const overlayBoxes: AnnotationOverlayBox[] = [];
-    for (const c of rawAnalysis.overflowCulprits) {
+    for (const c of firstPass.overflowCulprits) {
       if (c.inFirstFold) {
         overlayBoxes.push({
           badge: `OVERFLOW +${c.overflowPx}px`,
@@ -472,7 +614,7 @@ export async function inspectViewportLayout(
         });
       }
     }
-    for (const occ of rawAnalysis.occludedCtas) {
+    for (const occ of firstPass.occludedCtas) {
       if (occ.inFirstFold) {
         overlayBoxes.push({
           badge: `OCCLUDED ${occ.occlusionRatio}`,
@@ -489,19 +631,16 @@ export async function inspectViewportLayout(
       }
     }
 
-    if (overlayBoxes.length > 0) {
+    if (overlayBoxes.length > 0 && cleanScreenshotBuffer) {
       await injectRedBoxAnnotations(page, overlayBoxes);
-      annotatedScreenshotBuffer = await page.screenshot({
-        type: 'jpeg',
-        quality: 74,
-        fullPage: false,
-      });
+      annotatedScreenshotBuffer =
+        (await captureViewportJpegResilient(page, 74)) ?? cleanScreenshotBuffer;
       await removeRedBoxAnnotations(page);
     } else {
       annotatedScreenshotBuffer = cleanScreenshotBuffer;
     }
 
-    if (options.outputDir) {
+    if (options.outputDir && cleanScreenshotBuffer && annotatedScreenshotBuffer) {
       await mkdir(options.outputDir, { recursive: true });
       const cleanName = `${options.viewportName}-clean.jpg`;
       const annotatedName = `${options.viewportName}-annotated.jpg`;
@@ -512,14 +651,174 @@ export async function inspectViewportLayout(
     }
   }
 
+  // Pass 2 (bounded to 600ms so below-fold sampling never drops first-fold results or screenshots):
+  const belowFoldOccluded =
+    firstPass.belowFoldCount > 0
+      ? await Promise.race([
+          evaluateInPage(page, () => {
+          function describeElement(el: Element): string {
+            const tag = el.tagName.toLowerCase();
+            const testId = el.getAttribute('data-testid');
+            if (testId) return `[data-testid='${testId}']`;
+            if (el.id) return `#${el.id}`;
+            const classAttr = typeof el.className === 'string' ? el.className.trim() : '';
+            if (classAttr) {
+              const classes = classAttr
+                .split(/\s+/)
+                .filter((c) => c && !c.startsWith('__'))
+                .slice(0, 2);
+              if (classes.length > 0) return `.${classes.join('.')}`;
+            }
+            return tag;
+          }
+
+          function getParentAcrossShadow(node: Element): Element | null {
+            if (node.parentElement) return node.parentElement;
+            const root = node.getRootNode();
+            return root instanceof ShadowRoot ? root.host : null;
+          }
+
+          function deepElementFromPoint(x: number, y: number): Element | null {
+            let hit = document.elementFromPoint(x, y);
+            const visited = new Set<Element>();
+            while (hit && hit.shadowRoot && !visited.has(hit)) {
+              visited.add(hit);
+              const inner = hit.shadowRoot.elementFromPoint(x, y);
+              if (!inner || inner === hit) break;
+              hit = inner;
+            }
+            return hit;
+          }
+
+          function isRelatedNode(target: Element, hit: Element | null): boolean {
+            if (!hit) return false;
+            if (hit === target || target.contains(hit) || hit.contains(target)) return true;
+            let curr: Node | null = hit;
+            while (curr) {
+              if (curr === target) return true;
+              if (curr.parentElement) {
+                curr = curr.parentElement;
+              } else {
+                const root = curr.getRootNode();
+                curr = root instanceof ShadowRoot ? root.host : null;
+              }
+            }
+            return false;
+          }
+
+          const vw = document.documentElement.clientWidth || window.innerWidth;
+          const vh = window.innerHeight;
+          const nodes = Array.from(document.querySelectorAll('[data-preflight-bf-cta]'));
+          const found: Array<{
+            selector: string;
+            label: string;
+            occluderSelector: string;
+            occludedPoints: number;
+            totalPoints: number;
+            occlusionRatio: string;
+            inFirstFold: boolean;
+            boundingBox: { x: number; y: number; width: number; height: number };
+          }> = [];
+
+          for (const btn of nodes) {
+            const initialRect = btn.getBoundingClientRect();
+            btn.removeAttribute('data-preflight-bf-cta');
+            btn.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior });
+
+            const rawRect = btn.getBoundingClientRect();
+            let visLeft = rawRect.left;
+            let visTop = rawRect.top;
+            let visRight = rawRect.right;
+            let visBottom = rawRect.bottom;
+            let clippedOut = false;
+            let cur: Element | null = getParentAcrossShadow(btn);
+            while (cur && cur !== document.body && cur !== document.documentElement) {
+              const st = window.getComputedStyle(cur);
+              const cr = cur.getBoundingClientRect();
+              if (/(hidden|clip|scroll|auto)/.test(st.overflowX)) {
+                visLeft = Math.max(visLeft, cr.left);
+                visRight = Math.min(visRight, cr.right);
+              }
+              if (/(hidden|clip|scroll|auto)/.test(st.overflowY)) {
+                visTop = Math.max(visTop, cr.top);
+                visBottom = Math.min(visBottom, cr.bottom);
+              }
+              if (visRight - visLeft < 8 || visBottom - visTop < 8) {
+                clippedOut = true;
+                break;
+              }
+              cur = getParentAcrossShadow(cur);
+            }
+            if (clippedOut) continue;
+
+            const w = visRight - visLeft;
+            const h = visBottom - visTop;
+            const points = [
+              { x: visLeft + w * 0.2, y: visTop + h * 0.2, isCenter: false },
+              { x: visLeft + w * 0.8, y: visTop + h * 0.2, isCenter: false },
+              { x: visLeft + w * 0.5, y: visTop + h * 0.5, isCenter: true },
+              { x: visLeft + w * 0.2, y: visTop + h * 0.8, isCenter: false },
+              { x: visLeft + w * 0.8, y: visTop + h * 0.8, isCenter: false },
+            ].filter((pt) => pt.x >= 0 && pt.x < vw && pt.y >= 0 && pt.y < vh);
+
+            if (points.length >= 3) {
+              let occludedPoints = 0;
+              let centerOccluded = false;
+              let firstOccluder: Element | null = null;
+              for (const pt of points) {
+                const hit = deepElementFromPoint(pt.x, pt.y);
+                if (!isRelatedNode(btn, hit)) {
+                  occludedPoints++;
+                  if (pt.isCenter) centerOccluded = true;
+                  if (!firstOccluder && hit) firstOccluder = hit;
+                }
+              }
+              if (occludedPoints >= 2 || centerOccluded) {
+                const sel = describeElement(btn);
+                const pct = Math.round((occludedPoints / points.length) * 100);
+                const rawText = (
+                  btn.textContent ||
+                  btn.getAttribute('aria-label') ||
+                  (btn as HTMLInputElement).value ||
+                  sel
+                )
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 40);
+                found.push({
+                  selector: sel,
+                  label: rawText || sel,
+                  occluderSelector: firstOccluder ? describeElement(firstOccluder) : 'overlay',
+                  occludedPoints,
+                  totalPoints: points.length,
+                  occlusionRatio: `${pct}% (${occludedPoints}/${points.length})`,
+                  inFirstFold: false,
+                  boundingBox: {
+                    x: Math.round(initialRect.left),
+                    y: Math.round(initialRect.top),
+                    width: Math.round(initialRect.width),
+                    height: Math.round(initialRect.height),
+                  },
+                });
+              }
+            }
+          }
+
+          window.scrollTo(0, 0);
+          return found;
+        }).catch(() => []),
+          new Promise<never[]>((resolveTimeout) => setTimeout(() => resolveTimeout([]), 600)),
+        ])
+      : [];
+
   return {
-    isBlank: rawAnalysis.isBlank,
-    horizontalOverflowPx: rawAnalysis.horizontalOverflowPx,
-    overflowTriggered: rawAnalysis.overflowTriggered,
-    overflowCulprits: rawAnalysis.overflowCulprits,
-    overflowUsedFallback: rawAnalysis.overflowUsedFallback,
-    occludedCtas: rawAnalysis.occludedCtas,
-    skippedCtas: rawAnalysis.skippedCtas,
+    isBlank: firstPass.isBlank,
+    horizontalOverflowPx: firstPass.horizontalOverflowPx,
+    overflowTriggered: firstPass.overflowTriggered,
+    overflowCulprits: firstPass.overflowCulprits,
+    overflowUsedFallback: firstPass.overflowUsedFallback,
+    occludedCtas: [...firstPass.occludedCtas, ...belowFoldOccluded],
+    skippedCtas: firstPass.skippedCtas,
     brokenImages,
     cleanScreenshotBuffer,
     annotatedScreenshotBuffer,
@@ -532,8 +831,9 @@ async function injectRedBoxAnnotations(
   page: Page,
   boxes: AnnotationOverlayBox[],
 ): Promise<void> {
-  await page
-    .evaluate((items) => {
+  await evaluateInPage(
+    page,
+    (items) => {
       const existing = document.getElementById('__preflight_annotation_overlay__');
       if (existing) existing.remove();
 
@@ -593,9 +893,7 @@ async function injectRedBoxAnnotations(
 }
 
 async function removeRedBoxAnnotations(page: Page): Promise<void> {
-  await page
-    .evaluate(() => {
-      document.getElementById('__preflight_annotation_overlay__')?.remove();
-    })
-    .catch(() => {});
+  await evaluateInPage(page, () => {
+    document.getElementById('__preflight_annotation_overlay__')?.remove();
+  }).catch(() => {});
 }

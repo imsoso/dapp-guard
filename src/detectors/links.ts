@@ -2,6 +2,7 @@ import pLimit from 'p-limit';
 import type { Page } from 'playwright';
 import { READONLY_USER_AGENT } from '../core/browser.js';
 import type { AuthConfig, LinksReport } from '../types.js';
+import { evaluateInPage } from '../utils/page-eval.js';
 import { redactUrl } from '../utils/redact.js';
 
 export interface ExtractedLinkCandidate {
@@ -15,16 +16,14 @@ export async function extractLinksFromPage(
 ): Promise<ExtractedLinkCandidate[]> {
   if (maxLinksToCheck <= 0) return [];
 
-  const rawLinks = await page
-    .evaluate(() => {
-      const anchors = Array.from(document.querySelectorAll('a[href]'));
-      return anchors.map((a) => ({
-        rawHref: a.getAttribute('href') ?? '',
-        resolvedHref: (a as HTMLAnchorElement).href ?? '',
-        text: (a.textContent ?? a.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim().slice(0, 60),
-      }));
-    })
-    .catch(() => []);
+  const rawLinks = await evaluateInPage(page, () => {
+    const anchors = Array.from(document.querySelectorAll('a[href]'));
+    return anchors.map((a) => ({
+      rawHref: a.getAttribute('href') ?? '',
+      resolvedHref: (a as HTMLAnchorElement).href ?? '',
+      text: (a.textContent ?? a.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim().slice(0, 60),
+    }));
+  }).catch(() => []);
 
   const seen = new Set<string>();
   const out: ExtractedLinkCandidate[] = [];
@@ -173,14 +172,22 @@ export async function scanExtractedLinks(options: ScanLinksOptions): Promise<Lin
   let checkedCount = 0;
   let truncatedCount = 0;
 
+  // Probe same-origin links before cross-origin social/external links so slow 4s external timeouts
+  // cannot starve same-origin routes inside the shared 4.5s link stage budget.
+  const orderedCandidates = [...options.candidates].sort((a, b) => {
+    const aSame = new URL(a.url).origin === targetOrigin ? 0 : 1;
+    const bSame = new URL(b.url).origin === targetOrigin ? 0 : 1;
+    return aSame - bSame;
+  });
+
   try {
     await Promise.all(
-      options.candidates.map((cand) =>
+      orderedCandidates.map((cand) =>
         limit(async () => {
           const remaining = deadline - Date.now();
           const redacted = redactUrl(cand.url);
 
-          if (remaining <= 60 || budgetController.signal.aborted) {
+          if (remaining <= 80 || budgetController.signal.aborted) {
             truncatedCount++;
             unverifiedLinks.push({
               redactedUrl: redacted,
@@ -190,37 +197,50 @@ export async function scanExtractedLinks(options: ScanLinksOptions): Promise<Lin
             return;
           }
 
-          checkedCount++;
           const isSameOrigin = new URL(cand.url).origin === targetOrigin;
 
           if (isSameOrigin) {
+            // Same-origin TIMEOUT is only a confirmed P1 dead_link after 2 full `sameTimeout` attempts (Section 4.4)
+            if (remaining < sameTimeout) {
+              truncatedCount++;
+              unverifiedLinks.push({
+                redactedUrl: redacted,
+                status: 'BUDGET_TRUNCATED',
+                text: cand.text,
+              });
+              return;
+            }
+
+            checkedCount++;
+            let completedFullRetry = false;
             let attempt = await probeSingleHttpUrl(
               cand.url,
               sameOriginHeaders,
-              Math.min(sameTimeout, remaining),
+              sameTimeout,
               budgetController.signal,
               fetchFn,
             );
 
-            // Retry once on same-origin timeout if budget permits
+            // Retry once on same-origin timeout if full retry budget permits
             const remainingAfterFirst = deadline - Date.now();
             if (
               !attempt.ok &&
               attempt.timedOut &&
               !budgetController.signal.aborted &&
-              remainingAfterFirst > 250
+              remainingAfterFirst >= sameTimeout
             ) {
+              completedFullRetry = true;
               attempt = await probeSingleHttpUrl(
                 cand.url,
                 sameOriginHeaders,
-                Math.min(sameTimeout, remainingAfterFirst),
+                sameTimeout,
                 budgetController.signal,
                 fetchFn,
               );
             }
 
             if (!attempt.ok) {
-              if (budgetController.signal.aborted && Date.now() >= deadline) {
+              if (!completedFullRetry || budgetController.signal.aborted || Date.now() >= deadline) {
                 unverifiedLinks.push({
                   redactedUrl: redacted,
                   status: 'BUDGET_TRUNCATED',
@@ -245,6 +265,7 @@ export async function scanExtractedLinks(options: ScanLinksOptions): Promise<Lin
               });
             }
           } else {
+            checkedCount++;
             // Cross-origin: strictly bare headers (never attach auth!)
             const attempt = await probeSingleHttpUrl(
               cand.url,
