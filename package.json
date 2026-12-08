@@ -1,0 +1,44 @@
+{
+  "name": "dapp-guard",
+  "version": "1.0.1",
+  "description": "Pre-launch automated visual, link, runtime, and read-only Web3 RPC/wallet inspector for Web3 DApps and SaaS.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "preflight": "./dist/cli.js",
+    "dapp-guard": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "targets.example.json",
+    "README.md"
+  ],
+  "scripts": {
+    "preflight": "tsx src/cli.ts",
+    "dapp-guard": "tsx src/cli.ts",
+    "demo": "tsx demo/server.ts",
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/redact.test.ts tests/config-scorer.test.ts tests/ai-reporters.test.ts"
+  },
+  "dependencies": {
+    "commander": "^12.1.0",
+    "openai": "^4.77.0",
+    "ora": "^8.1.1",
+    "p-limit": "^6.2.0",
+    "picocolors": "^1.1.1",
+    "playwright": "^1.50.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsup": "^8.3.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

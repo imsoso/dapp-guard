@@ -1,0 +1,56 @@
+{
+  "defaults": {
+    "lang": "en",
+    "timeoutMs": 9000,
+    "sameOriginLinkTimeoutMs": 2000,
+    "crossOriginLinkTimeoutMs": 4000,
+    "maxLinksToCheck": 30,
+    "rpcLatencyWarnMs": 1500,
+    "rpcLatencyFailMs": 4000,
+    "viewports": [
+      { "name": "desktop", "width": 1440, "height": 900, "isMobile": false },
+      { "name": "mobile", "width": 390, "height": 844, "isMobile": true }
+    ],
+    "ignoreConsolePatterns": [
+      "Download the React DevTools",
+      "Third-party cookie will be blocked",
+      "Failed to launch 'wc:' because the scheme does not have a registered handler"
+    ],
+    "ignoreUrlPatterns": [
+      "google-analytics.com",
+      "googletagmanager.com",
+      "sentry.io"
+    ]
+  },
+  "targets": [
+    {
+      "id": "staging-dex-app",
+      "name": "AcmeSwap Staging",
+      "url": "https://staging.example-dex.io",
+      "type": "web3-dapp",
+      "auth": {
+        "httpCredentials": {
+          "username": "staging",
+          "password": "$STAGING_BASIC_AUTH_PASSWORD"
+        },
+        "extraHTTPHeaders": {
+          "x-preflight-bypass": "$WAF_BYPASS_TOKEN"
+        },
+        "storageStatePath": "./auth/staging-state.json"
+      },
+      "criticalSelectors": [
+        "[data-testid='connect-wallet-btn']",
+        "button:has-text('Swap')"
+      ],
+      "web3": {
+        "enabled": true,
+        "walletTriggerSelector": "[data-testid='connect-wallet-btn']",
+        "expectedWalletModalSelectors": ["[data-rk]", "w3m-modal", "[role='dialog']"],
+        "rpcEndpoints": [
+          { "name": "Ethereum Mainnet", "url": "$ETH_MAINNET_RPC_URL", "expectedChainId": "0x1" },
+          { "name": "Arbitrum One", "url": "https://arb1.arbitrum.io/rpc", "expectedChainId": "0xa4b1" }
+        ]
+      }
+    }
+  ]
+}
