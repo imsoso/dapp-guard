@@ -1,7 +1,7 @@
 # Web3 DApp / SaaS 上线前自动化巡检器 — MVP 开发文档（PRD + 技术方案）
 
 > **代号（暂定）**：`preflight`（Web3 & SaaS Pre-Launch Inspector）
-> **文档版本**：v1.0.1（正式冻结勘误版）
+> **文档版本**：v1.0.2（上线前硬化同步版，含 Day 5 实测调优与安全评审勘误，见第 7 节）
 > **目标周期**：5 天稳健落地可运行、可录屏传播、可交付离线体检报告的 CLI 版本
 
 ---
@@ -583,16 +583,16 @@ AI 摘要 : 页面内置节点触发 429 且无备用节点导致 eth_call 完�
 | **Day 5**<br>真实站点复核、调优与 30 秒录屏成片 | 1. 实测 **3 个真实 Web3 DApp + 2 个出海 SaaS 站**，逐条人工复核每条 P0/P1，微调启发式选择器与噪声过滤规则并归档复核记录 | 1. 基于双端口离线 `demo/` 靶场录制中/英文（`--lang en` / `--lang zh`）30 秒演示视频素材<br>2. 完成全量单测、脱敏与 Auth 隔离审计签收 | 交付 CLI v1.0.1 + 2 条可直接发布至 X / 掘金的 30 秒高清对比视频素材 |
 
 ### 6.2 功能、安全与准确性验收标准
-- [ ] **性能与超时封顶**：常规站点常态耗时 **10–16 秒**；慢站点与多 RPC 端点（`Promise.all` 并行 `<=7.5s`）严格收敛于 **采集 `19s` + AI `6s` = 总计 `25s`** 硬上限内，超时输出 Partial Report。
-- [ ] **可验证的准确性**：
+- [x] **性能与超时封顶**：常规站点常态耗时 **10–16 秒**；慢站点与多 RPC 端点（`Promise.all` 并行 `<=7.5s`）严格收敛于 **采集 `19s` + AI `6s` = 总计 `25s`** 硬上限内，超时输出 Partial Report。
+- [x] **可验证的准确性**：
   1. 双端口离线靶场全部负向防误报用例 `0` 误报；`dex-demo` 黄金快照稳定断言确定性字段：`verdict === 'BLOCK'`、`score === 27`、`deductionSummary.rawTotal === 76`、`deductionSummary.cappedTotal === 73`、`counts === { P0: 1, P1: 4, P2: 2 }` 及每条 Issue 的 `{ severity, category, viewport, occurrences }`（不耦合动态耗时与路径）。
-  2. 任一视口发生 DNS/TLS/Crash `status === 'error'` 时稳定产出 P0 `BLOCK`。
-  3. 5 个真实线上站点的每条 P0/P1 均经人工复核归档，P0/P1 实测误报率 **≤ 10%**。
-- [ ] **鉴权隔离、脱敏与只读红线**：
-  1. **同源凭据隔离单测**：验证配置 `auth.extraHTTPHeaders` 后，页面向 `:4174` 发出的跨源子资源请求与 `links.ts` 对 `:4174` 的跨源探测请求中 **100% 不包含该 Header**。
-  2. **脱敏单测**：验证 `/v2/<key>`、QuickNode/Chainstack 私有子域、UUID Key、长 Hex、Query Key、堆栈 URL、Bearer Token **100% 打码**，语义长路径 `/docs/tokenomics-and-vesting-schedule` **0 误伤**，且 300 字符边界截断不破坏脱敏。
-  3. **AI 白名单与只读单测**：验证 `AiSafePayload` 中目标域名、兄弟子域与裸主机名均替换为 `<TARGET_HOST>`；主动 RPC 仅允许发出 `eth_chainId` 与 `eth_blockNumber`。
-- [ ] **离线可交付**：`report.html`（`< 600KB`）在断网无 Node 环境下双击即开，交互完整。
+  2. 任一视口发生 DNS/TLS/Crash 或非 WAF 主文档 `404/410/5xx`（`status === 'error'`）时稳定产出 P0 `BLOCK`。
+  3. 5 个真实线上站点的每条 P0/P1 均经人工复核归档（见 [day5-live-audit.md](./day5-live-audit.md)），P0/P1 实测误报率 **0.0% ≤ 10%**。
+- [x] **鉴权隔离、脱敏与只读红线**：
+  1. **同源凭据隔离单测**：验证配置 `auth.extraHTTPHeaders` 后，页面向 `:4174` 发出的跨源子资源请求（含同源 `302` 跳跨源）与 `links.ts` 跨源探测及同源 `302` 跨源跳转请求中 **100% 不包含该 Header**。
+  2. **脱敏单测**：验证 `/v2/<key>`（含无协议头裸路径）、QuickNode/Chainstack 私有子域、UUID Key、长 Hex、Query Key、堆栈 URL、Bearer/Basic Token 及 `x-api-key` / `apiKey` / `secret` / `password` 键值 **100% 打码**，语义长路径 `/docs/tokenomics-and-vesting-schedule` **0 误伤**，且 300 字符边界截断不破坏脱敏。
+  3. **AI 白名单与只读单测**：验证 `AiSafePayload` 中目标域名、兄弟子域与裸主机名均替换为 `<TARGET_HOST>`（多租户托管后缀如 `*.vercel.app` / `*.pages.dev` 不误伤其他租户）；主动 RPC 仅允许发出 `eth_chainId` 与 `eth_blockNumber`。
+- [x] **离线可交付**：`report.html`（`< 600KB`）在断网无 Node 环境下双击即开，交互完整。
 
 ### 6.3 「X / 掘金 30 秒演示录屏」专项验证指标
 1. **30 秒分镜节奏表（100% 本地双端口离线可复现，含 Mock LLM）**：
@@ -603,3 +603,30 @@ AI 摘要 : 页面内置节点触发 429 且无备用节点导致 eth_call 完�
 2. **视觉与合规硬指标**：
    - 首屏红框线宽 `≥ 3px`、角标字号 `≥ 14px`，经社媒视频流压缩后依然清晰可辨。
    - 公开视频统一基于双端口离线 `demo/` 靶场（含 `:4174` Mock LLM）录制，断网 100% 稳定复现，零第三方点名合规风险。
+
+---
+
+## 7. v1.0.2 实现同步勘误与已知边界记录（Errata）
+
+在 Day 5 真实主流站点巡检调优与发布前代码评审后，以下行为细节已同步固化至代码与回归测试，作为 v1.0.1 正文的正式勘误补充：
+
+1. **CLI 符号链接入口兼容（`src/cli.ts`）**：
+   - 入口直跑判定对 `process.argv[1]` 与 `fileURLToPath(import.meta.url)` 双侧执行 `realpathSync` 解析，确保通过 `npx`、`npm link` 或全局 `bin` 多级软链调用时正常执行并透传退出码（`0 / 1 / 2`）。
+2. **死链探测手动重定向、网络错误重试与状态细分（`src/detectors/links.ts`、`src/types.ts`）**：
+   - **逐跳同源鉴权隔离**：禁用 `fetch` 默认 `redirect: 'follow'`，改用 `redirect: 'manual'` 逐跳追踪（上限 `5` 跳）。仅在当前跳 `origin === targetOrigin` 时携带 `auth.extraHTTPHeaders` 与 `Basic Auth`，一旦重定向至外域立即剥离为仅含只读 `User-Agent` 的裸请求。
+   - **同源超时与偶发网络错误双重试**：同源链接优先于跨源外链调度；首次探测出现超时（`TIMEOUT`）**或非超时网络错误（如偶发 `ECONNRESET` / 连接失败）**时，只要 `4.5s` 池剩余预算充足均自动重试 `1` 次。连续两次失败才判 **P1 `dead_link`**（状态记 `TIMEOUT` 或 `NETWORK_ERROR`）；因阶段总预算不足未能完成第二次确认探测的统一归入 **P2 `unverified_link`**（`BUDGET_TRUNCATED`）。
+   - **同源 `401 / 403 / 429 / 999` 显式归档**：不再静默丢弃，统一记入 **P2 `unverified_link`** 并保留真实 HTTP 状态码（P1 `dead_link` 仍严格限定于 `404 / 410 / 5xx`、双次超时与双次网络错误）。
+   - **主文档 `404 / 410 / 5xx` 防假放行**：目标根 URL 主文档若未命中 WAF 挑战特征但直接返回 HTTP `404 / 410 / >=500`，视口标记 `status: 'error'` 并产出 **P0 `navigation_or_blank_failure`**（`BLOCK`）。
+3. **`19.0s` 全局硬上限、`pageWedged` 隔离与批量容错（`src/core/runner.ts`、`src/detectors/layout.ts`）**：
+   - `inspectTarget` 顶层维护共享 `collectionDeadline = startedAt + 19_000` 与级联 `AbortSignal`，贯穿视口导航、分段布局检测、截图（含慢 WebFont 下的原生 CDP `Page.captureScreenshot` 兜底）、链接提取、死链扫描、钱包探活、`passiveWeb3.flush()` 及 `context.close()`。
+   - 若页面渲染主线程在布局求值阶段卡死超时，会话标记 `pageWedged = true`，保留已有局部结果并跳过该页后续链接提取与钱包点击，防止单页悬挂并发破坏截图或 DOM。
+   - 视口级 `newContext`/`newPage`（如无效 `storageStatePath`）与批量 `run` 模式目标级异常均独立捕获并降级生成 P0 `BLOCK` 报告，不泄漏 `BrowserContext`，也不中断其余正常目标的报告输出。
+4. **Web3 被动视口隔离、弹窗点击前基线与渐进超时（`src/detectors/web3.ts`）**：
+   - 被动 JSON-RPC 拦截严格要求请求体含 `jsonrpc: "2.0"` 并过滤 `ignoreUrlPatterns`；`recoveredByFallback` 按 `(viewport, method)` 独立核算，任一视口持续失败未恢复即不被另一视口的成功响应冲抵。
+   - 钱包点击前对已可见的候选弹窗节点（如首屏 Cookie / 隐私同意框）建立基线标记，点击后仅认新增或新变为可见的弹窗；探活内部按视口实时写入结果，预算耗尽时保留已完成视口结果并将超时视口显式记为 `failed`。
+5. **自由文本/多租户托管域脱敏与 CLI 参数校验（`src/utils/redact.ts`、`src/cli.ts`、`src/config/schema.ts`）**：
+   - `redactText` 新增键值凭据（`x-api-key`、`apiKey`、`secret`、`password`、`token` 等）与无协议头 `host/(v1|v2|v3|rpc|api)/<key>`、私有节点子域打码；`maskTargetHost` 内置 `vercel.app`、`pages.dev`、`netlify.app`、`github.io`、`workers.dev` 等多租户公共后缀表，避免跨租户过度打码。
+   - `--timeout`（`1000–15000` ms，受 `19s` 总采集预算约束，移除原 `11000ms` 静默截断）与 `--concurrency`（`1–32`）均执行 `/^\d+$/` 严格整数校验。
+6. **已知低频边界记录（Known Boundaries）**：
+   - **同源多跳慢重定向共享单次超时**：`links.ts` 的单次尝试超时（`sameOriginLinkTimeoutMs`，默认 `2000ms`）作用于整条重定向链（最多 `5` 跳）。若目标同源路由存在 2 跳以上的慢速网关跳转且单链总耗时超过 `2000ms`，重试后仍超时会被记为 `dead_link (TIMEOUT)`；触发概率低，遇到重度多跳 SSO/网关路由时可在 `targets.json` 中调大 `sameOriginLinkTimeoutMs`（最大 `4500ms`）。
+   - **本地 CLI 链接探测网络范围**：本地运行时死链探针会请求目标页面 DOM 中的 `http(s)://` 链接（含内网/本地 Staging 地址）；若后续将内核封装为对外多租户托管服务，必须在 `fetchFn` / DNS 解析层开启私网与云元数据 IP 的 SSRF 拦截。

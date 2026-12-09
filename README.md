@@ -3,7 +3,7 @@
 Lightweight pre-launch / post-deploy automated inspector CLI for **Web3 DApps & Global SaaS**:
 one command runs **Desktop (`1440×900`) vs Mobile (`390×844`) layout break comparison**, **dead-link & runtime error capture**, and **read-only Web3 JSON-RPC / wallet modal probing** within a strict `25s` (`19s` collection + `6s` AI) budget, producing fully redacted offline single-file `report.html`, `report.md`, and `report.json`.
 
-See [docs/prd-tech-spec.md](./docs/prd-tech-spec.md) for the full v1.0.1 PRD and technical specification.
+See [docs/prd-tech-spec.md](./docs/prd-tech-spec.md) for the full PRD, technical specification, and v1.0.2 errata.
 
 ## Requirements
 

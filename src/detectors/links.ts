@@ -239,7 +239,7 @@ export interface ScanLinksOptions {
 /**
  * Scans extracted links with `p-limit(4)` within a 4.5s total budget:
  * - Hop-by-hop manual redirect handling guarantees 0% auth header leakage when same-origin links redirect cross-origin.
- * - Same-origin links: 2000ms timeout, 1 automatic timeout retry -> 404/410/5xx, 2x timeout, or immediate network error = P1 `dead_link`; 401/403/429/999 = P2 `unverified_link`.
+ * - Same-origin links: 2000ms timeout, 1 automatic retry on timeout OR transient network error (e.g. ECONNRESET) -> 404/410/5xx, 2x timeout, or 2x network error = P1 `dead_link`; 401/403/429/999 = P2 `unverified_link`.
  * - Cross-origin links: strictly bare headers, 4000ms timeout, no retry -> 404/410/5xx = P1 `dead_link`; 401/403/429/999/timeout/network-error/truncated = P2 `unverified_link`.
  */
 export async function scanExtractedLinks(options: ScanLinksOptions): Promise<LinksReport> {
@@ -316,7 +316,8 @@ export async function scanExtractedLinks(options: ScanLinksOptions): Promise<Lin
             }
 
             checkedCount++;
-            let completedFullRetry = false;
+            let completedFullTimeoutRetry = false;
+            let completedRetryAttempt = false;
             let attempt = await probeSingleHttpUrlManualRedirects(
               cand.url,
               targetOrigin,
@@ -327,25 +328,31 @@ export async function scanExtractedLinks(options: ScanLinksOptions): Promise<Lin
               fetchFn,
             );
 
-            // Retry once ONLY on same-origin per-attempt timeout when full retry budget permits
+            // Retry once on same-origin timeout OR transient network error (e.g. ECONNRESET) before grading P1 dead_link
             const remainingAfterFirst = deadline - Date.now();
             if (
               !attempt.ok &&
-              attempt.timedOut &&
+              !attempt.budgetAborted &&
               attempt.lastHopSameOrigin &&
-              !stageSignal.aborted &&
-              remainingAfterFirst >= sameTimeout
+              !stageSignal.aborted
             ) {
-              completedFullRetry = true;
-              attempt = await probeSingleHttpUrlManualRedirects(
-                cand.url,
-                targetOrigin,
-                sameOriginHeaders,
-                bareCrossOriginHeaders,
-                sameTimeout,
-                stageSignal,
-                fetchFn,
-              );
+              const canRetryTimeout = attempt.timedOut && remainingAfterFirst >= sameTimeout;
+              const canRetryNetworkErr = !attempt.timedOut && remainingAfterFirst >= 250;
+
+              if (canRetryTimeout || canRetryNetworkErr) {
+                const retryBudget = Math.min(sameTimeout, remainingAfterFirst);
+                completedRetryAttempt = true;
+                completedFullTimeoutRetry = retryBudget >= sameTimeout;
+                attempt = await probeSingleHttpUrlManualRedirects(
+                  cand.url,
+                  targetOrigin,
+                  sameOriginHeaders,
+                  bareCrossOriginHeaders,
+                  retryBudget,
+                  stageSignal,
+                  fetchFn,
+                );
+              }
             }
 
             if (!attempt.ok) {
@@ -364,8 +371,8 @@ export async function scanExtractedLinks(options: ScanLinksOptions): Promise<Lin
                     status: 'TIMEOUT',
                     text: cand.text,
                   });
-                } else if (!completedFullRetry) {
-                  // Stage budget did not have room for the 2nd mandatory 2s retry
+                } else if (!completedFullTimeoutRetry) {
+                  // Stage budget did not have room for a full 2s second attempt
                   unverifiedLinks.push({
                     redactedUrl: redacted,
                     status: 'BUDGET_TRUNCATED',
@@ -380,15 +387,23 @@ export async function scanExtractedLinks(options: ScanLinksOptions): Promise<Lin
                   });
                 }
               } else {
-                // Immediate non-timeout network failure (connection refused, DNS/TLS error, redirect loop)
-                if (attempt.lastHopSameOrigin) {
-                  deadLinks.push({
+                // Non-timeout network failure (connection refused, ECONNRESET, DNS/TLS error, redirect loop)
+                if (!attempt.lastHopSameOrigin) {
+                  unverifiedLinks.push({
                     redactedUrl: redacted,
                     status: 'NETWORK_ERROR',
                     text: cand.text,
                   });
-                } else {
+                } else if (!completedRetryAttempt) {
+                  // Not enough remaining stage budget to confirm with a 2nd attempt -> avoid single-flake P1 false positive
                   unverifiedLinks.push({
+                    redactedUrl: redacted,
+                    status: 'BUDGET_TRUNCATED',
+                    text: cand.text,
+                  });
+                  truncatedCount++;
+                } else {
+                  deadLinks.push({
                     redactedUrl: redacted,
                     status: 'NETWORK_ERROR',
                     text: cand.text,

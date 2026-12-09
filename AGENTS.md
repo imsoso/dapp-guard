@@ -12,7 +12,8 @@ DApp Guard (`preflight`) is a Node.js 22+ TypeScript ESM CLI for automated pre-l
 - `src/ai/`: Allowlist-only AI diagnosis client with `5.5s` timeout degradation (`client.ts`, `prompt.ts`).
 - `src/reporters/`: Single-file `<600KB` offline HTML side-by-side comparison report (`html.ts`), Markdown (`markdown.ts`), JSON (`json.ts`), and terminal summary renderer (`terminal.ts`).
 - `demo/`: Dual-port fully offline test & recording range (`:4173` main DApp/SaaS pages + `:4174` cross-origin 403, Mock JSON-RPC, and Mock OpenAI-compatible LLM).
-- `docs/prd-tech-spec.md`: Frozen v1.0.1 PRD and technical specification.
+- `docs/prd-tech-spec.md`: PRD and technical specification (with v1.0.2 synchronized errata and known boundaries).
+- `docs/day5-live-audit.md`: Day 5 live mainstream site false-positive audit and 30s bilingual demo video delivery record.
 
 ## Development and verification
 

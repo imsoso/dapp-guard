@@ -396,17 +396,26 @@ describe('Code Review P0 / P1 / P2 comprehensive regression suite', () => {
     expect(slowRes.report.verdict).toBe('BLOCK');
   });
 
-  it('P2-8: classifies immediate same-origin network errors as NETWORK_ERROR dead_link and records same-origin 401/403 in unverifiedLinks', async () => {
+  it('P2-8: retries transient same-origin ECONNRESET once, grades persistent network errors as NETWORK_ERROR dead_link, and records same-origin 401/403 in unverifiedLinks', async () => {
+    const callCounts: Record<string, number> = {};
     const res = await scanExtractedLinks({
       targetUrl: 'https://app.acme.io/',
       sourceViewport: 'desktop',
       candidates: [
+        { url: 'https://app.acme.io/transient-reset', text: 'Flaky Socket' },
         { url: 'https://app.acme.io/econnrefused', text: 'Broken Upstream' },
         { url: 'https://app.acme.io/admin', text: 'Admin Gated' },
         { url: 'https://app.acme.io/forbidden', text: 'WAF Gated' },
       ],
       fetchFn: async (input) => {
         const u = String(input);
+        callCounts[u] = (callCounts[u] ?? 0) + 1;
+        if (u.endsWith('/transient-reset')) {
+          if (callCounts[u] === 1) {
+            throw new TypeError('fetch failed: read ECONNRESET');
+          }
+          return new Response('Recovered OK', { status: 200 });
+        }
         if (u.endsWith('/econnrefused')) {
           throw new TypeError('fetch failed: ECONNREFUSED');
         }
@@ -417,6 +426,9 @@ describe('Code Review P0 / P1 / P2 comprehensive regression suite', () => {
       },
     });
 
+    // Both transient-reset (recovered on 2nd attempt) and econnrefused (failed 2/2) were retried once
+    expect(callCounts['https://app.acme.io/transient-reset']).toBe(2);
+    expect(callCounts['https://app.acme.io/econnrefused']).toBe(2);
     expect(res.truncatedCount).toBe(0);
     expect(res.deadLinks).toEqual([
       {
