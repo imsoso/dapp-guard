@@ -5,7 +5,13 @@ const PRIVATE_SUBDOMAIN_PROVIDERS = [
   'chainstacklabs.com',
 ] as const;
 
-const TWO_PART_PUBLIC_SUFFIXES = new Set([
+/**
+ * Country-code second-level domains AND multi-tenant hosting public suffixes.
+ * When a target hostname is `<tenant>.<suffix>` (3 labels, e.g. `my-app.vercel.app` or `acme.co.uk`),
+ * `<tenant>.<suffix>` is preserved as the base tenant domain so unrelated `other.vercel.app` hosts
+ * are NOT over-masked; 4+ labels (`api.team.vercel.app`) strip the first label to `team.vercel.app`.
+ */
+const TWO_PART_PUBLIC_AND_HOSTING_SUFFIXES = new Set([
   'co.uk',
   'org.uk',
   'gov.uk',
@@ -27,6 +33,30 @@ const TWO_PART_PUBLIC_SUFFIXES = new Set([
   'co.in',
   'co.nz',
   'co.za',
+  // Multi-tenant PaaS / static / edge hosting suffixes
+  'vercel.app',
+  'now.sh',
+  'pages.dev',
+  'workers.dev',
+  'r2.dev',
+  'trycloudflare.com',
+  'netlify.app',
+  'github.io',
+  'gitlab.io',
+  'fly.dev',
+  'railway.app',
+  'onrender.com',
+  'web.app',
+  'firebaseapp.com',
+  'amplifyapp.com',
+  'cloudfront.net',
+  'herokuapp.com',
+  'azurewebsites.net',
+  'ngrok-free.app',
+  'ngrok.app',
+  'ngrok.io',
+  'deno.dev',
+  'surge.sh',
 ]);
 
 const API_VERSION_OR_RPC_PREFIXES = new Set(['v1', 'v2', 'v3', 'rpc', 'api']);
@@ -179,34 +209,79 @@ export function redactUrl(rawUrl: string): string {
 const URL_IN_TEXT_RE = /\b(?:https?|wss?):\/\/[^\s"'<>`]+/gi;
 const TRAILING_PUNCTUATION_RE = /[),.;:!?\]}]+$/;
 
+// Scheme-less private RPC provider subdomain references (e.g. my-secret.quiknode.pro/abc123...)
+const SCHEMELESS_PRIVATE_PROVIDER_RE =
+  /(?<![A-Za-z0-9/:-])(?!<REDACTED>\.)(?:[a-z0-9-]+\.)+(quiknode\.pro|p2pify\.com|blastapi\.io|chainstacklabs\.com)(?::\d+)?(?:\/[^\s"'<>`]*)?/gi;
+
+// Scheme-less host[:port]/(v1|v2|v3|rpc|api)/<rest> references (e.g. 127.0.0.1:4174/v2/demoSecretKey123456)
+const SCHEMELESS_API_PATH_URL_RE =
+  /(?<![A-Za-z0-9/:-])((?:[a-z0-9-]+\.)+[a-z0-9-]+|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\/(?:v1|v2|v3|rpc|api)\/[^\s"'<>`]+/gi;
+
+// Quoted JSON/JS secret fields (e.g. "apiKey":"sk-...", 'x-api-key': '...', "password": "...")
+const QUOTED_SECRET_KV_RE =
+  /((?:["']?[A-Za-z0-9_.-]*?(?:api[-_]?key|secret|password|passwd|jwt|private[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|session[-_]?token|client[-_]?secret)|["']?\bx-[a-z0-9-]+-(?:key|token|secret|bypass)|["']?\b(?:token|auth)\b)["']?\s*[:=]\s*)(["'])(?!<REDACTED>\2)([^"'\r\n]{4,})\2/gi;
+
+// Unquoted header/query/log secret assignments (e.g. x-api-key: sk_12345, apiKey=abc12345, password: secret)
+const UNQUOTED_STRONG_SECRET_KV_RE =
+  /(\b(?:[A-Za-z0-9_]*?(?:api[-_]?key|secret|password|passwd|jwt|private[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|session[-_]?token|client[-_]?secret)|x-[a-z0-9-]+-(?:key|token|secret|bypass))\s*[:=]\s*)(?!<REDACTED>|["'])(?!null\b|undefined\b|true\b|false\b)([^\s"',;}\])\r\n]{4,})/gi;
+
+// Bare `token:` / `token=` unquoted assignments require >= 8 chars so short ERC-20 symbols ("token: ETH") are preserved
+const UNQUOTED_GENERIC_TOKEN_KV_RE =
+  /(\btoken\s*[:=]\s*)(?!<REDACTED>|["'])(?!null\b|undefined\b)([^\s"',;}\])\r\n]{8,})/gi;
+
+function splitBalancedTrailingPunctuation(matched: string): { core: string; suffix: string } {
+  const trailingMatch = matched.match(TRAILING_PUNCTUATION_RE);
+  if (!trailingMatch) {
+    return { core: matched, suffix: '' };
+  }
+  let suffix = trailingMatch[0];
+  let core = matched.slice(0, matched.length - suffix.length);
+  while (
+    suffix.startsWith(')') &&
+    (core.match(/\(/g)?.length ?? 0) > (core.match(/\)/g)?.length ?? 0)
+  ) {
+    core += ')';
+    suffix = suffix.slice(1);
+  }
+  return { core, suffix };
+}
+
+function redactSchemelessUrlLike(matched: string): string {
+  const { core, suffix } = splitBalancedTrailingPunctuation(matched);
+  const synthetic = redactUrl(`https://${core}`);
+  const stripped = synthetic.startsWith('https://')
+    ? synthetic.slice('https://'.length)
+    : synthetic;
+  return `${stripped}${suffix}`;
+}
+
 /**
- * Redacts all HTTP(S)/WS(S) URLs, Bearer tokens, and Basic auth credentials inside free-form text,
- * stack traces, and console output.
+ * Redacts HTTP(S)/WS(S) URLs, scheme-less RPC/API URLs, Bearer/Basic credentials, and key-value
+ * secrets (`x-api-key`, `apiKey`, `secret`, `token`, `password`, etc.) inside free-form text.
  */
 export function redactText(text: string): string {
   if (!text) return text;
 
   let out = text.replace(URL_IN_TEXT_RE, (matched) => {
-    const trailingMatch = matched.match(TRAILING_PUNCTUATION_RE);
-    if (!trailingMatch) {
-      return redactUrl(matched);
-    }
-    let suffix = trailingMatch[0];
-    let candidate = matched.slice(0, matched.length - suffix.length);
-    // Keep balanced closing parens if URL itself contains an open paren
-    while (suffix.startsWith(')') && (candidate.match(/\(/g)?.length ?? 0) > (candidate.match(/\)/g)?.length ?? 0)) {
-      candidate += ')';
-      suffix = suffix.slice(1);
-    }
-    return `${redactUrl(candidate)}${suffix}`;
+    const { core, suffix } = splitBalancedTrailingPunctuation(matched);
+    return `${redactUrl(core)}${suffix}`;
   });
 
   // Redact embedded user:pass@ in non-standard URLs if any slipped
   out = out.replace(/((?:https?|wss?):\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1');
 
+  // Redact scheme-less private RPC subdomains and host/v1|v2|v3|rpc|api/<key> fragments
+  out = out.replace(SCHEMELESS_PRIVATE_PROVIDER_RE, redactSchemelessUrlLike);
+  out = out.replace(SCHEMELESS_API_PATH_URL_RE, redactSchemelessUrlLike);
+
   // Redact Bearer and Basic authorization tokens
   out = out.replace(/\bBearer\s+(?!<REDACTED>)[^\s"',;)\]]+/gi, 'Bearer <REDACTED>');
   out = out.replace(/\bBasic\s+(?!<REDACTED>)[A-Za-z0-9+/=]{8,}\b/gi, 'Basic <REDACTED>');
+
+  // Redact quoted and unquoted key-value secrets in headers, JSON logs, and stack traces
+  out = out.replace(QUOTED_SECRET_KV_RE, '$1$2<REDACTED>$2');
+  out = out.replace(UNQUOTED_STRONG_SECRET_KV_RE, '$1<REDACTED>');
+  out = out.replace(UNQUOTED_GENERIC_TOKEN_KV_RE, '$1<REDACTED>');
 
   return out;
 }
@@ -233,14 +308,16 @@ function computeMaskableBaseDomain(hostname: string): { mode: 'domain' | 'litera
   }
 
   const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
-  const isTwoPartPublicSuffix = TWO_PART_PUBLIC_SUFFIXES.has(lastTwo);
+  const isTwoPartPublicOrHostingSuffix = TWO_PART_PUBLIC_AND_HOSTING_SUFFIXES.has(lastTwo);
 
-  // e.g. acme.co.uk has 3 labels, but co.uk is a public suffix -> treat acme.co.uk as 2nd-level registered domain
-  if (isTwoPartPublicSuffix && labels.length === 3) {
+  // e.g. acme.co.uk or my-dapp.vercel.app has 3 labels, where the last 2 are a public/hosting suffix ->
+  // keep all 3 labels as the tenant's base domain so unrelated *.vercel.app hosts are not masked.
+  if (isTwoPartPublicOrHostingSuffix && labels.length === 3) {
     return { mode: 'domain', base: clean };
   }
 
-  // Strip the first label so sibling subdomains (app.pr-128.staging.acme.io & api.pr-128.staging.acme.io) share base
+  // Strip the first label so sibling subdomains (app.pr-128.staging.acme.io & api.pr-128.staging.acme.io,
+  // or app.team.vercel.app & api.team.vercel.app) share a common tenant base.
   return { mode: 'domain', base: labels.slice(1).join('.') };
 }
 

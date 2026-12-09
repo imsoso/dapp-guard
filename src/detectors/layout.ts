@@ -44,6 +44,8 @@ export interface LayoutInspectionResult {
   occludedCtas: OccludedCtaItem[];
   skippedCtas: string[];
   brokenImages: BrokenImageItem[];
+  partialTimedOut?: boolean;
+  pageWedged?: boolean;
   cleanScreenshotBuffer?: Buffer;
   annotatedScreenshotBuffer?: Buffer;
   screenshotCleanFile?: string;
@@ -56,30 +58,36 @@ export interface LayoutInspectOptions {
   lang?: Language;
   outputDir?: string;
   captureScreenshots?: boolean;
+  deadlineMs?: number;
 }
 
 async function captureViewportJpegResilient(
   page: Page,
   quality: number,
+  timeoutMs = 1100,
 ): Promise<Buffer | undefined> {
+  const boundedTimeout = Math.max(120, timeoutMs);
   try {
     return await page.screenshot({
       type: 'jpeg',
       quality,
       fullPage: false,
       animations: 'disabled',
-      timeout: 1100,
+      timeout: boundedTimeout,
     });
   } catch {
     // Fallback to raw CDP captureScreenshot when Playwright's font-ready barrier stalls on slow third-party web fonts
     try {
       const cdp = await page.context().newCDPSession(page);
       try {
-        const res = (await cdp.send('Page.captureScreenshot', {
-          format: 'jpeg',
-          quality,
-          captureBeyondViewport: false,
-        })) as { data: string };
+        const res = (await Promise.race([
+          cdp.send('Page.captureScreenshot', {
+            format: 'jpeg',
+            quality,
+            captureBeyondViewport: false,
+          }),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error('CDP screenshot timeout')), 450)),
+        ])) as { data: string };
         return Buffer.from(res.data, 'base64');
       } finally {
         await cdp.detach().catch(() => {});
@@ -94,24 +102,50 @@ export async function inspectViewportLayout(
   page: Page,
   options: LayoutInspectOptions,
 ): Promise<LayoutInspectionResult> {
+  const hardDeadline = options.deadlineMs ?? Date.now() + 2800;
+  const remainingMs = () => Math.max(0, hardDeadline - Date.now());
+  let partialTimedOut = false;
+
+  if (remainingMs() <= 80) {
+    return {
+      isBlank: false,
+      horizontalOverflowPx: 0,
+      overflowTriggered: false,
+      overflowCulprits: [],
+      overflowUsedFallback: false,
+      occludedCtas: [],
+      skippedCtas: [],
+      brokenImages: [],
+      partialTimedOut: true,
+    };
+  }
+
   // Brief gentle scroll warmup to trigger first-screen lazy observers, then snap back to top
-  await evaluateInPage(page, async () => {
-    const targetY = Math.min(Math.round(window.innerHeight * 0.5), 420);
-    if (document.documentElement.scrollHeight > window.innerHeight + 20) {
-      window.scrollTo(0, targetY);
-      await new Promise((r) => setTimeout(r, 90));
-      window.scrollTo(0, 0);
-      await new Promise((r) => setTimeout(r, 60));
-    } else {
-      window.scrollTo(0, 0);
-    }
-  }).catch(() => {});
+  if (remainingMs() > 450) {
+    await Promise.race([
+      evaluateInPage(page, async () => {
+        const targetY = Math.min(Math.round(window.innerHeight * 0.5), 420);
+        if (document.documentElement.scrollHeight > window.innerHeight + 20) {
+          window.scrollTo(0, targetY);
+          await new Promise((r) => setTimeout(r, 90));
+          window.scrollTo(0, 0);
+          await new Promise((r) => setTimeout(r, 60));
+        } else {
+          window.scrollTo(0, 0);
+        }
+      }).catch(() => {}),
+      new Promise<void>((r) => setTimeout(r, Math.min(260, remainingMs() - 200))),
+    ]);
+  }
 
   // Pass 1 (strictly at scrollY = 0, no below-the-fold scrolling):
   // Evaluates blank state, horizontal overflow, broken images, and FIRST-FOLD CTA occlusions
   // so clean/annotated first-fold screenshots never suffer scroll-triggered hero fade-outs.
-  const firstPass = await evaluateInPage(
-    page,
+  const pass1Budget = Math.max(120, Math.min(1800, remainingMs()));
+  let pass1Timer: NodeJS.Timeout | undefined;
+  const firstPass = await Promise.race([
+    evaluateInPage(
+      page,
     ({ criticalSelectors }) => {
       function describeElement(el: Element): string {
         const tag = el.tagName.toLowerCase();
@@ -587,7 +621,29 @@ export async function inspectViewportLayout(
       };
     },
     { criticalSelectors: options.criticalSelectors ?? [] },
-  );
+    ),
+    new Promise<null>((resolveTimeout) => {
+      pass1Timer = setTimeout(() => resolveTimeout(null), pass1Budget);
+    }),
+  ]).finally(() => {
+    if (pass1Timer) clearTimeout(pass1Timer);
+  });
+
+  if (!firstPass) {
+    // Renderer main thread hung during DOM evaluation; mark pageWedged so Stage C won't mutate page concurrently
+    return {
+      isBlank: false,
+      horizontalOverflowPx: 0,
+      overflowTriggered: false,
+      overflowCulprits: [],
+      overflowUsedFallback: false,
+      occludedCtas: [],
+      skippedCtas: [],
+      brokenImages: [],
+      partialTimedOut: true,
+      pageWedged: true,
+    };
+  }
 
   const brokenImages: BrokenImageItem[] = firstPass.brokenImages.map((b) => ({
     selector: b.selector,
@@ -603,7 +659,15 @@ export async function inspectViewportLayout(
 
   // Capture first-fold screenshots BEFORE scrolling down to below-the-fold CTAs
   if (options.captureScreenshots !== false) {
-    cleanScreenshotBuffer = await captureViewportJpegResilient(page, 72);
+    if (remainingMs() > 140) {
+      cleanScreenshotBuffer = await captureViewportJpegResilient(
+        page,
+        72,
+        Math.min(1100, remainingMs() - 60),
+      );
+    } else {
+      partialTimedOut = true;
+    }
 
     const overlayBoxes: AnnotationOverlayBox[] = [];
     for (const c of firstPass.overflowCulprits) {
@@ -631,12 +695,22 @@ export async function inspectViewportLayout(
       }
     }
 
-    if (overlayBoxes.length > 0 && cleanScreenshotBuffer) {
-      await injectRedBoxAnnotations(page, overlayBoxes);
-      annotatedScreenshotBuffer =
-        (await captureViewportJpegResilient(page, 74)) ?? cleanScreenshotBuffer;
-      await removeRedBoxAnnotations(page);
+    if (overlayBoxes.length > 0 && cleanScreenshotBuffer && remainingMs() > 180) {
+      try {
+        await injectRedBoxAnnotations(page, overlayBoxes);
+        annotatedScreenshotBuffer =
+          (await captureViewportJpegResilient(
+            page,
+            74,
+            Math.min(900, Math.max(120, remainingMs() - 60)),
+          )) ?? cleanScreenshotBuffer;
+      } finally {
+        await removeRedBoxAnnotations(page);
+      }
     } else {
+      if (overlayBoxes.length > 0 && remainingMs() <= 180) {
+        partialTimedOut = true;
+      }
       annotatedScreenshotBuffer = cleanScreenshotBuffer;
     }
 
@@ -651,11 +725,16 @@ export async function inspectViewportLayout(
     }
   }
 
-  // Pass 2 (bounded to 600ms so below-fold sampling never drops first-fold results or screenshots):
-  const belowFoldOccluded =
-    firstPass.belowFoldCount > 0
-      ? await Promise.race([
-          evaluateInPage(page, () => {
+  // Pass 2 (bounded by remaining layout deadline so below-fold sampling never drops first-fold results or screenshots):
+  let belowFoldOccluded: OccludedCtaItem[] = [];
+  if (firstPass.belowFoldCount > 0) {
+    const pass2Budget = Math.min(600, remainingMs() - 50);
+    if (pass2Budget <= 80) {
+      partialTimedOut = true;
+    } else {
+      let pass2Timer: NodeJS.Timeout | undefined;
+      const pass2Res = await Promise.race([
+        evaluateInPage(page, () => {
           function describeElement(el: Element): string {
             const tag = el.tagName.toLowerCase();
             const testId = el.getAttribute('data-testid');
@@ -807,9 +886,20 @@ export async function inspectViewportLayout(
           window.scrollTo(0, 0);
           return found;
         }).catch(() => []),
-          new Promise<never[]>((resolveTimeout) => setTimeout(() => resolveTimeout([]), 600)),
-        ])
-      : [];
+        new Promise<null>((resolveTimeout) => {
+          pass2Timer = setTimeout(() => resolveTimeout(null), pass2Budget);
+        }),
+      ]).finally(() => {
+        if (pass2Timer) clearTimeout(pass2Timer);
+      });
+
+      if (pass2Res === null) {
+        partialTimedOut = true;
+      } else {
+        belowFoldOccluded = pass2Res;
+      }
+    }
+  }
 
   return {
     isBlank: firstPass.isBlank,
@@ -820,6 +910,7 @@ export async function inspectViewportLayout(
     occludedCtas: [...firstPass.occludedCtas, ...belowFoldOccluded],
     skippedCtas: firstPass.skippedCtas,
     brokenImages,
+    partialTimedOut,
     cleanScreenshotBuffer,
     annotatedScreenshotBuffer,
     screenshotCleanFile,

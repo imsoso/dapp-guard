@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { access, copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +22,11 @@ import {
   launchSharedBrowser,
   type BrowserLaunchOptions,
 } from './core/browser.js';
-import { inspectTarget, type TargetInspectionArtifacts } from './core/runner.js';
+import {
+  buildTargetFatalErrorResult,
+  inspectTarget,
+  type TargetInspectionArtifacts,
+} from './core/runner.js';
 import { renderHtmlReport } from './reporters/html.js';
 import { renderJsonReport } from './reporters/json.js';
 import { renderMarkdownReport } from './reporters/markdown.js';
@@ -159,10 +164,33 @@ export interface CliRuntimeDeps {
   fetchFn?: typeof fetch;
   beforeContextAuthRoute?: (context: BrowserContext) => Promise<void>;
   stabilizeWaitMs?: number;
+  collectionBudgetMs?: number;
   aiTimeoutMs?: number;
   log?: (line: string) => void;
   errLog?: (line: string) => void;
   enableSpinner?: boolean;
+}
+
+export function parseStrictIntegerFlag(
+  rawValue: string | undefined,
+  flagName: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (rawValue === undefined) return undefined;
+  const trimmed = rawValue.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new ConfigValidationError(
+      `Invalid ${flagName} "${rawValue}". Expected an integer between ${min} and ${max}.`,
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new ConfigValidationError(
+      `${flagName} must be an integer between ${min} and ${max} (received ${rawValue}).`,
+    );
+  }
+  return parsed;
 }
 
 function detectExplicitNoAiAndVisionConflict(rawArgv: string[], flags: CommonCliFlags): boolean {
@@ -195,7 +223,8 @@ async function executeTargetsPipeline(
   const env = deps.env ?? process.env;
   const formats = parseReportFormats(flags.format ?? 'html,md,json');
   const outDir = resolve(flags.out ?? defaultTimestampOutDir());
-  const concurrency = Math.max(1, Number.parseInt(flags.concurrency ?? '2', 10) || 2);
+  const concurrency =
+    parseStrictIntegerFlag(flags.concurrency, '--concurrency', 1, 32) ?? 2;
 
   const explicitAi = detectExplicitAiFlag(rawArgv, flags);
   const aiConfig = resolveAiConfigFromEnv(
@@ -247,17 +276,23 @@ async function executeTargetsPipeline(
     const results = await Promise.all(
       targets.map((target) =>
         limit(async () => {
+          const targetStart = Date.now();
           const targetOutDir =
             targets.length > 1 ? join(outDir, target.id) : outDir;
-          return inspectTarget(target, {
-            browser,
-            outputDir: targetOutDir,
-            stabilizeWaitMs: deps.stabilizeWaitMs,
-            fetchFn: deps.fetchFn,
-            beforeContextAuthRoute: deps.beforeContextAuthRoute,
-            aiDiagnoseHook: async (prelim, rawUrl, artifacts) =>
-              generateAiDiagnosis(prelim, rawUrl, artifacts, aiConfig),
-          });
+          try {
+            return await inspectTarget(target, {
+              browser,
+              outputDir: targetOutDir,
+              stabilizeWaitMs: deps.stabilizeWaitMs,
+              collectionBudgetMs: deps.collectionBudgetMs,
+              fetchFn: deps.fetchFn,
+              beforeContextAuthRoute: deps.beforeContextAuthRoute,
+              aiDiagnoseHook: async (prelim, rawUrl, artifacts) =>
+                generateAiDiagnosis(prelim, rawUrl, artifacts, aiConfig),
+            });
+          } catch (err) {
+            return buildTargetFatalErrorResult(target, err, Date.now() - targetStart);
+          }
         }),
       ),
     );
@@ -340,8 +375,11 @@ function attachSharedOptions(cmd: Command): Command {
     .option('--no-ai', 'Disable AI diagnosis')
     .option('--ai-vision', 'Include compressed first-fold screenshots in AI diagnosis (do NOT use on confidential Staging)')
     .option('--model <name>', 'OpenAI-compatible model name (defaults to PREFLIGHT_AI_MODEL)')
-    .option('--concurrency <n>', 'Max concurrent targets in run mode', '2')
-    .option('--timeout <ms>', 'Per-viewport navigation timeout in milliseconds')
+    .option('--concurrency <n>', 'Max concurrent targets in run mode (1-32)', '2')
+    .option(
+      '--timeout <ms>',
+      'Per-viewport navigation timeout in ms (1000-15000; bounded by 19s total collection budget)',
+    )
     .option('--strict', 'CI gate mode: exit with code 2 on BLOCK or INCONCLUSIVE', false)
     .option('--open', 'Open report.html in default browser after completion', false);
 }
@@ -391,10 +429,8 @@ export async function runCli(
     }
 
     const lang = parseLanguageOption(flags.lang) ?? 'en';
-    const timeoutMs = flags.timeout ? Number.parseInt(flags.timeout, 10) : undefined;
-    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 1000)) {
-      throw new ConfigValidationError('--timeout must be an integer >= 1000 (ms).');
-    }
+    const timeoutMs = parseStrictIntegerFlag(flags.timeout, '--timeout', 1000, 15000);
+    parseStrictIntegerFlag(flags.concurrency, '--concurrency', 1, 32);
 
     const extraHeaders = parseCliHeaderList(flags.header ?? [], env);
     const web3Enabled = detectExplicitWeb3Flag(argv, flags) ?? true;
@@ -427,10 +463,8 @@ export async function runCli(
     }
 
     const lang = parseLanguageOption(flags.lang);
-    const timeoutMs = flags.timeout ? Number.parseInt(flags.timeout, 10) : undefined;
-    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 1000)) {
-      throw new ConfigValidationError('--timeout must be an integer >= 1000 (ms).');
-    }
+    const timeoutMs = parseStrictIntegerFlag(flags.timeout, '--timeout', 1000, 15000);
+    parseStrictIntegerFlag(flags.concurrency, '--concurrency', 1, 32);
 
     const extraHeaders = parseCliHeaderList(flags.header ?? [], env);
     const web3Enabled = detectExplicitWeb3Flag(argv, flags);
@@ -468,10 +502,20 @@ export async function runCli(
   }
 }
 
-const isDirectRun =
-  process.argv[1] &&
-  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+function resolveRealPathOrFallback(filePath: string): string {
+  const abs = resolve(filePath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
 
-if (isDirectRun) {
+export function isMainEntrypoint(argv1: string | undefined, metaUrl: string): boolean {
+  if (!argv1) return false;
+  return resolveRealPathOrFallback(argv1) === resolveRealPathOrFallback(fileURLToPath(metaUrl));
+}
+
+if (isMainEntrypoint(process.argv[1], import.meta.url)) {
   process.exitCode = await runCli(process.argv);
 }

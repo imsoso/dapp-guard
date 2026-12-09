@@ -65,7 +65,7 @@ export const Web3ConfigSchema = z.object({
 
 export const DefaultsSchema = z.object({
   lang: z.enum(['en', 'zh']).default('en'),
-  timeoutMs: z.number().int().min(1000).max(18000).default(9000),
+  timeoutMs: z.number().int().min(1000).max(15000).default(9000),
   sameOriginLinkTimeoutMs: z.number().int().min(300).max(4500).default(2000),
   crossOriginLinkTimeoutMs: z.number().int().min(300).max(4500).default(4000),
   maxLinksToCheck: z.number().int().min(0).max(200).default(30),
@@ -82,7 +82,7 @@ export const TargetEntrySchema = z.object({
   url: z.string().url(),
   type: z.enum(['web3-dapp', 'saas']).default('web3-dapp'),
   lang: z.enum(['en', 'zh']).optional(),
-  timeoutMs: z.number().int().min(1000).max(18000).optional(),
+  timeoutMs: z.number().int().min(1000).max(15000).optional(),
   sameOriginLinkTimeoutMs: z.number().int().min(300).max(4500).optional(),
   crossOriginLinkTimeoutMs: z.number().int().min(300).max(4500).optional(),
   maxLinksToCheck: z.number().int().min(0).max(200).optional(),

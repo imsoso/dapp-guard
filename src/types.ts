@@ -147,10 +147,14 @@ export interface LinksReport {
   skippedReason?: 'no_ok_viewport';
   checkedCount: number;
   truncatedCount: number;
-  deadLinks: Array<{ redactedUrl: string; status: number | 'TIMEOUT'; text: string }>;
+  deadLinks: Array<{
+    redactedUrl: string;
+    status: number | 'TIMEOUT' | 'NETWORK_ERROR';
+    text: string;
+  }>;
   unverifiedLinks: Array<{
     redactedUrl: string;
-    status: number | 'TIMEOUT' | 'BUDGET_TRUNCATED';
+    status: number | 'TIMEOUT' | 'BUDGET_TRUNCATED' | 'NETWORK_ERROR';
     text: string;
   }>;
 }

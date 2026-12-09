@@ -37,11 +37,11 @@ npm run preflight -- run -c targets.json --strict
 
 ## Security & Privacy Guarantees
 
-1. **Same-Origin Auth Isolation**: `auth.extraHTTPHeaders` and `--header` are injected strictly via `context.route` and `links.ts` origin checks (`requestOrigin === targetOrigin`), preventing credential leakage to third-party scripts, CDNs, or cross-origin links.
-2. **Two-Layer Redaction**: Private provider subdomains (`*.quiknode.pro`, `*.p2pify.com`, `*.blastapi.io`, `*.chainstacklabs.com`), `/v1|v2|v3|rpc|api/<key>`, UUIDs, long hex strings, sensitive query params, and `Bearer` tokens are redacted before persisting reports or calling LLMs, while semantic paths like `/docs/tokenomics-and-vesting-schedule` remain intact.
-3. **AI Allowlist & `<TARGET_HOST>` Masking**: AI text diagnostics follow `redactText -> maskTargetHost -> slice(0, 300)` (covering sibling subdomains and bare hostnames).
+1. **Same-Origin Auth Isolation**: `auth.extraHTTPHeaders` and `--header` are injected strictly via `context.route` and hop-by-hop manual redirect checks in `links.ts` (`requestOrigin === targetOrigin`), preventing credential leakage to third-party scripts, CDNs, cross-origin links, or same-origin `30x` redirects jumping to external domains.
+2. **Two-Layer Redaction**: Private provider subdomains (`*.quiknode.pro`, `*.p2pify.com`, `*.blastapi.io`, `*.chainstacklabs.com`), `/v1|v2|v3|rpc|api/<key>` (with or without URL scheme), UUIDs, long hex strings, sensitive query params, `Bearer`/`Basic` tokens, and key-value secrets (`x-api-key`, `apiKey`, `secret`, `token`, `password`) are redacted before persisting reports or calling LLMs, while semantic paths like `/docs/tokenomics-and-vesting-schedule` remain intact.
+3. **AI Allowlist & `<TARGET_HOST>` Masking**: AI text diagnostics follow `redactText -> maskTargetHost -> slice(0, 300)` (covering sibling subdomains, bare hostnames, and multi-tenant hosting suffixes like `*.vercel.app` / `*.pages.dev`).
    - **Important (`--ai-vision`)**: When `--ai-vision` is enabled, compressed first-fold JPEG screenshots are sent **without pixel-level text/domain blurring** to your configured LLM endpoint. **Do not enable `--ai-vision` on confidential unreleased Staging pages.**
-4. **Read-Only Web3 & Anti-Bot Compliance**: Active RPC probes strictly execute `eth_chainId` and `eth_blockNumber` only. Private keys and write operations are never touched. Cloudflare / Turnstile / CAPTCHA challenge pages are immediately reported as `blocked` (`INCONCLUSIVE`) and never bypassed.
+4. **Read-Only Web3, Anti-Bot & Local Network Scope**: Active RPC probes strictly execute `eth_chainId` and `eth_blockNumber` only. Private keys and write operations are never touched. Cloudflare / Turnstile / CAPTCHA challenge pages are immediately reported as `blocked` (`INCONCLUSIVE`) and never bypassed. Note: as a local CLI, dead-link scanning probes `<a href>` URLs rendered by the target page from your local machine (including localhost/intranet URLs for internal Staging checks); if wrapping `preflight` inside a hosted multi-tenant web service, add DNS/IP SSRF blocking against private and cloud-metadata ranges.
 
 ## Exit Codes
 

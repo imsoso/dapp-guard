@@ -1,4 +1,5 @@
 import type { Page, Request } from 'playwright';
+import { isJsonRpcPostPayload } from './web3.js';
 import { redactText, redactUrl } from '../utils/redact.js';
 
 export interface NetworkFailureEntry {
@@ -33,9 +34,7 @@ function isLikelyJsonRpcRequest(req: Request, knownRpcUrls: Set<string>): boolea
   const url = req.url();
   if (knownRpcUrls.has(url)) return true;
   if (req.method() !== 'POST') return false;
-  const postData = req.postData();
-  if (!postData) return false;
-  return postData.includes('"jsonrpc"') && postData.includes('"method"');
+  return isJsonRpcPostPayload(req.postData());
 }
 
 function isCoreSameOriginStaticAsset(

@@ -34,13 +34,17 @@ export function assertAllowedRpcMethod(method: string): asserts method is Allowe
   }
 }
 
-interface RawJsonRpcCallItem {
+export interface RawJsonRpcCallItem {
   id?: unknown;
   method: string;
 }
 
-function parseJsonRpcRequestCalls(postData: string | null): RawJsonRpcCallItem[] {
-  if (!postData) return [];
+/**
+ * Strictly parses JSON-RPC 2.0 single or batch request bodies (`jsonrpc === "2.0"` and non-empty `method`).
+ * Arbitrary REST/analytics POST payloads with a `"method"` property are excluded.
+ */
+export function parseJsonRpcRequestCalls(postData: string | null): RawJsonRpcCallItem[] {
+  if (!postData || !postData.includes('"jsonrpc"')) return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(postData);
@@ -54,19 +58,33 @@ function parseJsonRpcRequestCalls(postData: string | null): RawJsonRpcCallItem[]
     if (
       entry &&
       typeof entry === 'object' &&
+      (entry as { jsonrpc?: unknown }).jsonrpc === '2.0' &&
       'method' in entry &&
-      typeof (entry as { method?: unknown }).method === 'string'
+      typeof (entry as { method?: unknown }).method === 'string' &&
+      (entry as { method: string }).method.trim().length > 0
     ) {
       calls.push({
         id: (entry as { id?: unknown }).id,
-        method: (entry as { method: string }).method,
+        method: (entry as { method: string }).method.trim(),
       });
     }
   }
   return calls;
 }
 
+export function isJsonRpcPostPayload(postData: string | null): boolean {
+  return parseJsonRpcRequestCalls(postData).length > 0;
+}
+
+function matchesAnyUrlPattern(url: string, patterns: string[]): boolean {
+  for (const pat of patterns) {
+    if (pat && url.includes(pat)) return true;
+  }
+  return false;
+}
+
 export interface PassiveRpcRecord {
+  viewport: string;
   method: string;
   redactedEndpoint: string;
   ok: boolean;
@@ -74,29 +92,47 @@ export interface PassiveRpcRecord {
   errorSummary?: string;
 }
 
+export interface PassiveAttachOptions {
+  viewportName?: string;
+  ignoreUrlPatterns?: string[];
+}
+
+export interface PassiveViewportHandle {
+  pauseCollection: () => void;
+}
+
 export class PassiveWeb3Aggregator {
   private readonly records: PassiveRpcRecord[] = [];
   private readonly pendingResponses = new Set<Promise<void>>();
   private wsErrors = 0;
 
-  attachToPage(page: Page): void {
+  attachToPage(page: Page, options: PassiveAttachOptions = {}): PassiveViewportHandle {
+    const viewportName = options.viewportName ?? 'default';
+    const ignoreUrlPatterns = options.ignoreUrlPatterns ?? [];
     const reqTimings = new WeakMap<Request, number>();
     const handledRequests = new WeakSet<Request>();
+    let paused = false;
 
     page.on('websocket', (ws) => {
+      if (paused) return;
+      if (matchesAnyUrlPattern(ws.url(), ignoreUrlPatterns)) return;
       ws.on('socketerror', () => {
-        this.wsErrors++;
+        if (!paused) {
+          this.wsErrors++;
+        }
       });
     });
 
     page.on('request', (req) => {
+      if (paused) return;
       if (req.method() === 'POST') {
         reqTimings.set(req, Date.now());
       }
     });
 
     page.on('requestfailed', (req) => {
-      if (handledRequests.has(req) || req.method() !== 'POST') return;
+      if (paused || handledRequests.has(req) || req.method() !== 'POST') return;
+      if (matchesAnyUrlPattern(req.url(), ignoreUrlPatterns)) return;
       const calls = parseJsonRpcRequestCalls(req.postData());
       if (calls.length === 0) return;
       handledRequests.add(req);
@@ -108,6 +144,7 @@ export class PassiveWeb3Aggregator {
 
       for (const c of calls) {
         this.records.push({
+          viewport: viewportName,
           method: c.method,
           redactedEndpoint,
           ok: false,
@@ -119,7 +156,8 @@ export class PassiveWeb3Aggregator {
 
     page.on('response', (res) => {
       const req = res.request();
-      if (handledRequests.has(req) || req.method() !== 'POST') return;
+      if (paused || handledRequests.has(req) || req.method() !== 'POST') return;
+      if (matchesAnyUrlPattern(req.url(), ignoreUrlPatterns)) return;
       const calls = parseJsonRpcRequestCalls(req.postData());
       if (calls.length === 0) return;
       handledRequests.add(req);
@@ -150,6 +188,7 @@ export class PassiveWeb3Aggregator {
           }
           for (const c of calls) {
             this.records.push({
+              viewport: viewportName,
               method: c.method,
               redactedEndpoint,
               ok: false,
@@ -166,6 +205,7 @@ export class PassiveWeb3Aggregator {
         } catch {
           for (const c of calls) {
             this.records.push({
+              viewport: viewportName,
               method: c.method,
               redactedEndpoint,
               ok: false,
@@ -192,6 +232,7 @@ export class PassiveWeb3Aggregator {
             const hasError = !matched || Boolean(matched.error) || !('result' in matched);
             const errObj = matched?.error as { code?: number; message?: string } | undefined;
             this.records.push({
+              viewport: viewportName,
               method: call.method,
               redactedEndpoint,
               ok: !hasError,
@@ -211,6 +252,7 @@ export class PassiveWeb3Aggregator {
           const errObj = obj?.error as { code?: number; message?: string } | undefined;
           for (const call of calls) {
             this.records.push({
+              viewport: viewportName,
               method: call.method,
               redactedEndpoint,
               ok: !hasError,
@@ -232,16 +274,27 @@ export class PassiveWeb3Aggregator {
         this.pendingResponses.delete(task);
       });
     });
+
+    return {
+      pauseCollection: () => {
+        paused = true;
+      },
+    };
   }
 
   async flush(timeoutMs = 300): Promise<void> {
-    if (this.pendingResponses.size === 0) return;
+    if (this.pendingResponses.size === 0 || timeoutMs <= 0) return;
     await Promise.race([
       Promise.allSettled([...this.pendingResponses]),
       new Promise<void>((r) => setTimeout(r, timeoutMs)),
     ]);
   }
 
+  /**
+   * Aggregates passive RPC calls by `method` while enforcing PER-VIEWPORT fallback isolation:
+   * `recoveredByFallback` is true ONLY if every viewport that experienced failures on `method`
+   * also observed at least one successful response for `method` within its own lifecycle.
+   */
   summarize(): { groups: InterceptedRpcGroup[]; wsErrorCount: number } {
     const byMethod = new Map<
       string,
@@ -249,9 +302,9 @@ export class PassiveWeb3Aggregator {
         endpoints: Set<string>;
         totalCalls: number;
         failedCalls: number;
-        succeededCalls: number;
         maxLatencyMs: number;
         lastErrorSummary?: string;
+        byViewport: Map<string, { failed: number; succeeded: number }>;
       }
     >();
 
@@ -262,17 +315,25 @@ export class PassiveWeb3Aggregator {
           endpoints: new Set(),
           totalCalls: 0,
           failedCalls: 0,
-          succeededCalls: 0,
           maxLatencyMs: 0,
+          byViewport: new Map(),
         };
         byMethod.set(rec.method, bucket);
       }
       bucket.endpoints.add(rec.redactedEndpoint);
       bucket.totalCalls++;
+
+      let vpStats = bucket.byViewport.get(rec.viewport);
+      if (!vpStats) {
+        vpStats = { failed: 0, succeeded: 0 };
+        bucket.byViewport.set(rec.viewport, vpStats);
+      }
+
       if (rec.ok) {
-        bucket.succeededCalls++;
+        vpStats.succeeded++;
       } else {
         bucket.failedCalls++;
+        vpStats.failed++;
         if (rec.errorSummary) bucket.lastErrorSummary = rec.errorSummary;
       }
       if (rec.latencyMs > bucket.maxLatencyMs) {
@@ -282,12 +343,17 @@ export class PassiveWeb3Aggregator {
 
     const groups: InterceptedRpcGroup[] = [];
     for (const [method, b] of byMethod.entries()) {
+      const viewportsWithFailures = [...b.byViewport.values()].filter((vp) => vp.failed > 0);
+      const anyViewportUnrecovered = viewportsWithFailures.some((vp) => vp.succeeded === 0);
+      const recoveredByFallback =
+        viewportsWithFailures.length > 0 && !anyViewportUnrecovered;
+
       groups.push({
         method,
         endpointsRedacted: [...b.endpoints],
         totalCalls: b.totalCalls,
         failedCalls: b.failedCalls,
-        recoveredByFallback: b.failedCalls > 0 && b.succeededCalls > 0,
+        recoveredByFallback,
         maxLatencyMs: b.maxLatencyMs,
         lastErrorSummary: b.lastErrorSummary,
       });
@@ -303,7 +369,10 @@ export class PassiveWeb3Aggregator {
 function isRateLimitSignal(httpStatus?: number, rpcCode?: number, errMessage?: string): boolean {
   if (httpStatus === 429) return true;
   if (rpcCode === -32005) return true;
-  if (errMessage && /(rate[\s-]*limit|too many requests|compute units per second)/i.test(errMessage)) {
+  if (
+    errMessage &&
+    /(rate[\s-]*limit|too many requests|compute units per second)/i.test(errMessage)
+  ) {
     return true;
   }
   return false;
@@ -326,7 +395,7 @@ async function callAllowlistedRpcMethod(
   assertAllowedRpcMethod(method);
   const attemptSignal = AbortSignal.any([
     outerSignal,
-    AbortSignal.timeout(perAttemptTimeoutMs),
+    AbortSignal.timeout(Math.max(50, perAttemptTimeoutMs)),
   ]);
 
   try {
@@ -389,7 +458,7 @@ async function callAllowlistedRpcMethod(
 }
 
 async function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return;
+  if (signal.aborted || ms <= 0) return;
   await new Promise<void>((resolveSleep) => {
     const timer = setTimeout(resolveSleep, ms);
     signal.addEventListener(
@@ -414,12 +483,13 @@ export async function probeActiveRpcEndpoints(
     perAttemptTimeoutMs?: number;
     totalEndpointTimeoutMs?: number;
     retryBackoffsMs?: number[];
+    outerSignal?: AbortSignal;
   } = {},
 ): Promise<ActiveRpcProbeItem[]> {
   if (endpoints.length === 0) return [];
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const perAttemptMs = options.perAttemptTimeoutMs ?? 2500;
-  const totalCapMs = options.totalEndpointTimeoutMs ?? 7500;
+  const totalCapMs = Math.max(100, options.totalEndpointTimeoutMs ?? 7500);
   const backoffs = options.retryBackoffsMs ?? [300, 700];
 
   return Promise.all(
@@ -428,6 +498,10 @@ export async function probeActiveRpcEndpoints(
       const expectedChainId = normalizeChainIdHex(ep.expectedChainId);
       const outerController = new AbortController();
       const outerTimer = setTimeout(() => outerController.abort(), totalCapMs);
+      const combinedOuterSignal = options.outerSignal
+        ? AbortSignal.any([outerController.signal, options.outerSignal])
+        : outerController.signal;
+
       const startedAt = Date.now();
       let attempts = 0;
 
@@ -435,7 +509,7 @@ export async function probeActiveRpcEndpoints(
         let lastChainCall: Awaited<ReturnType<typeof callAllowlistedRpcMethod>> | undefined;
 
         for (let attemptIdx = 0; attemptIdx <= backoffs.length; attemptIdx++) {
-          if (outerController.signal.aborted) break;
+          if (combinedOuterSignal.aborted) break;
           attempts++;
 
           const [chainRes, blockRes] = await Promise.all([
@@ -443,14 +517,14 @@ export async function probeActiveRpcEndpoints(
               ep.url,
               'eth_chainId',
               fetchFn,
-              outerController.signal,
+              combinedOuterSignal,
               perAttemptMs,
             ),
             callAllowlistedRpcMethod(
               ep.url,
               'eth_blockNumber',
               fetchFn,
-              outerController.signal,
+              combinedOuterSignal,
               perAttemptMs,
             ),
           ]);
@@ -482,7 +556,6 @@ export async function probeActiveRpcEndpoints(
             };
           }
 
-          // Do not retry permanent auth failures (401/403)
           const failedRes = !chainRes.ok ? chainRes : blockRes;
           if (failedRes.httpStatus === 401 || failedRes.httpStatus === 403) {
             lastChainCall = failedRes;
@@ -490,8 +563,8 @@ export async function probeActiveRpcEndpoints(
           }
 
           lastChainCall = failedRes;
-          if (attemptIdx < backoffs.length && !outerController.signal.aborted) {
-            await sleepWithSignal(backoffs[attemptIdx]!, outerController.signal);
+          if (attemptIdx < backoffs.length && !combinedOuterSignal.aborted) {
+            await sleepWithSignal(backoffs[attemptIdx]!, combinedOuterSignal);
           }
         }
 
@@ -503,7 +576,7 @@ export async function probeActiveRpcEndpoints(
         );
         const timedOut =
           !rateLimited &&
-          Boolean(outerController.signal.aborted || lastChainCall?.timedOut);
+          Boolean(combinedOuterSignal.aborted || lastChainCall?.timedOut);
 
         return {
           name: ep.name,
@@ -517,7 +590,8 @@ export async function probeActiveRpcEndpoints(
           latencyMs,
           rateLimited,
           error: redactText(
-            lastChainCall?.errorMessage ?? (timedOut ? 'Active RPC probe timed out' : 'RPC error'),
+            lastChainCall?.errorMessage ??
+              (timedOut ? 'Active RPC probe timed out' : 'RPC error'),
           ),
         };
       } finally {
@@ -536,7 +610,6 @@ async function findVisibleWalletTrigger(
   explicitSelector?: string,
 ): Promise<{ locator: Locator; selectorDesc: string } | null> {
   if (explicitSelector) {
-    const loc = page.locator(explicitSelector).first();
     const count = await page.locator(explicitSelector).count().catch(() => 0);
     for (let i = 0; i < count; i++) {
       const candidate = page.locator(explicitSelector).nth(i);
@@ -544,11 +617,9 @@ async function findVisibleWalletTrigger(
         return { locator: candidate, selectorDesc: explicitSelector };
       }
     }
-    void loc;
     return null;
   }
 
-  // Heuristic match across visible buttons / role=button / Web3Modal & AppKit custom elements (including Shadow DOM)
   const matchedTrigger = await evaluateInPage(
     page,
     ({ matchSource, excludeSource }) => {
@@ -633,7 +704,9 @@ async function findVisibleWalletTrigger(
           const attrName = 'data-preflight-wallet-idx';
           el.setAttribute(attrName, '1');
           const testId = el.getAttribute('data-testid');
-          const cleanText = (el.textContent ?? el.getAttribute('label') ?? tag).replace(/\s+/g, ' ').trim();
+          const cleanText = (el.textContent ?? el.getAttribute('label') ?? tag)
+            .replace(/\s+/g, ' ')
+            .trim();
           return {
             query: `[${attrName}="1"]`,
             desc: testId ? `[data-testid='${testId}']` : cleanText || 'Connect Wallet',
@@ -656,13 +729,44 @@ async function findVisibleWalletTrigger(
   return null;
 }
 
-async function detectVisibleWalletModal(
-  page: Page,
-  modalSelectors: string[],
-): Promise<string | null> {
-  return evaluateInPage(
+/**
+ * Tags any `[role="dialog"]` / modal elements that are ALREADY visible prior to clicking
+ * (such as pre-existing cookie banners or announcement popups) so they cannot trigger a false pass.
+ */
+async function markPreExistingVisibleModals(page: Page, modalSelectors: string[]): Promise<void> {
+  await evaluateInPage(
     page,
     (selectors) => {
+      function isNodeEffectivelyVisible(node: Element): boolean {
+        let cur: Element | null = node;
+        while (cur && cur !== document.documentElement) {
+          if (
+            cur.hasAttribute('hidden') ||
+            cur.hasAttribute('inert') ||
+            cur.getAttribute('aria-hidden') === 'true'
+          ) {
+            return false;
+          }
+          const st = window.getComputedStyle(cur);
+          if (
+            st.display === 'none' ||
+            st.visibility === 'hidden' ||
+            parseFloat(st.opacity || '1') <= 0.05
+          ) {
+            return false;
+          }
+          cur = cur.parentElement;
+        }
+        const rect = node.getBoundingClientRect();
+        if (rect.width > 40 && rect.height > 40) return true;
+        if (node.shadowRoot && node.shadowRoot.childElementCount > 0) return true;
+        return false;
+      }
+
+      for (const old of document.querySelectorAll('[data-preflight-preexisting-modal]')) {
+        old.removeAttribute('data-preflight-preexisting-modal');
+      }
+
       for (const sel of selectors) {
         let nodes: NodeListOf<Element>;
         try {
@@ -671,18 +775,69 @@ async function detectVisibleWalletModal(
           continue;
         }
         for (const node of nodes) {
-          const st = window.getComputedStyle(node);
-          const rect = node.getBoundingClientRect();
-          if (st.display !== 'none' && st.visibility !== 'hidden') {
-            if (rect.width > 40 && rect.height > 40) return sel;
-            // Custom web-component modals (w3m-modal / appkit-modal) may host dimensions inside shadowRoot
-            if (node.shadowRoot && node.shadowRoot.childElementCount > 0) return sel;
+          if (isNodeEffectivelyVisible(node)) {
+            node.setAttribute('data-preflight-preexisting-modal', '1');
+          }
+        }
+      }
+    },
+    modalSelectors,
+  ).catch(() => {});
+}
+
+async function detectNewlyVisibleWalletModal(
+  page: Page,
+  modalSelectors: string[],
+): Promise<string | null> {
+  return evaluateInPage(
+    page,
+    (selectors) => {
+      function isNodeEffectivelyVisible(node: Element): boolean {
+        let cur: Element | null = node;
+        while (cur && cur !== document.documentElement) {
+          if (
+            cur.hasAttribute('hidden') ||
+            cur.hasAttribute('inert') ||
+            cur.getAttribute('aria-hidden') === 'true'
+          ) {
+            return false;
+          }
+          const st = window.getComputedStyle(cur);
+          if (
+            st.display === 'none' ||
+            st.visibility === 'hidden' ||
+            parseFloat(st.opacity || '1') <= 0.05
+          ) {
+            return false;
+          }
+          cur = cur.parentElement;
+        }
+        const rect = node.getBoundingClientRect();
+        if (rect.width > 40 && rect.height > 40) return true;
+        if (node.shadowRoot && node.shadowRoot.childElementCount > 0) return true;
+        return false;
+      }
+
+      for (const sel of selectors) {
+        let nodes: NodeListOf<Element>;
+        try {
+          nodes = document.querySelectorAll(sel);
+        } catch {
+          continue;
+        }
+        for (const node of nodes) {
+          if (node.getAttribute('data-preflight-preexisting-modal') === '1') {
+            continue;
+          }
+          if (isNodeEffectivelyVisible(node)) {
+            return sel;
           }
         }
       }
       return null;
-    }, modalSelectors)
-    .catch(() => null);
+    },
+    modalSelectors,
+  ).catch(() => null);
 }
 
 export interface OkViewportHandle {
@@ -696,9 +851,27 @@ export interface WalletCrossViewportOutcome {
   walletModalScreenshots: Record<string, string>;
 }
 
+function withBoundedPromise<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => T,
+): Promise<T> {
+  if (timeoutMs <= 0) return Promise.resolve(onTimeout());
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<T>((resolveFallback) => {
+      timer = setTimeout(() => resolveFallback(onTimeout()), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
  * Executes cross-viewport read-only wallet trigger probing AFTER first-fold screenshots complete.
- * Supports responsive conditional rendering (e.g. mobile hides or unmounts Connect Wallet button).
+ * - Accumulates results incrementally per viewport so timeouts preserve completed viewports and mark timed-out ones explicitly.
+ * - Captures pre-click visible modal baseline to prevent pre-existing `[role="dialog"]` banners from causing false passes.
  */
 export async function probeWalletAcrossViewports(
   okViewports: OkViewportHandle[],
@@ -707,6 +880,9 @@ export async function probeWalletAcrossViewports(
     ignoreConsolePatterns: string[];
     outputDir?: string;
     modalWaitMs?: number;
+    budgetMs?: number;
+    deadlineMs?: number;
+    signal?: AbortSignal;
   },
 ): Promise<WalletCrossViewportOutcome> {
   const walletProbes: Record<string, WalletViewportProbe> = {};
@@ -720,17 +896,72 @@ export async function probeWalletAcrossViewports(
     };
   }
 
-  // Step 1: Discover visible triggers across all `ok` viewports
+  const hardDeadline = options.deadlineMs ?? Date.now() + (options.budgetMs ?? 2800);
+  const remainingMs = () => Math.max(0, hardDeadline - Date.now());
+
+  if (remainingMs() <= 80 || options.signal?.aborted) {
+    for (const vp of okViewports) {
+      walletProbes[vp.viewportName] = {
+        viewport: vp.viewportName,
+        status: 'failed',
+        triggerSelector: web3Config.walletTriggerSelector,
+        modalDetected: false,
+        newPageErrors: 0,
+        newConsoleErrors: 0,
+        notes: 'Wallet probe skipped/failed due to exhausted 19s collection budget (timeout)',
+      };
+    }
+    return {
+      walletProbes,
+      explicitTriggerMissingEverywhere: false,
+      walletModalScreenshots,
+    };
+  }
+
+  // Step 1: Discover visible triggers across all `ok` viewports within bounded discovery budget
+  const discoveryTimeout = Math.min(900, Math.max(120, Math.floor(remainingMs() * 0.4)));
   const discovered = await Promise.all(
-    okViewports.map(async (vp) => ({
-      ...vp,
-      found: await findVisibleWalletTrigger(vp.page, web3Config.walletTriggerSelector),
-    })),
+    okViewports.map(async (vp) => {
+      const discoveryRes = await withBoundedPromise(
+        findVisibleWalletTrigger(vp.page, web3Config.walletTriggerSelector).then((found) => ({
+          timedOut: false,
+          found,
+        })),
+        discoveryTimeout,
+        () => ({ timedOut: true, found: null }),
+      );
+      return {
+        ...vp,
+        ...discoveryRes,
+      };
+    }),
   );
 
   const anyFound = discovered.some((d) => d.found !== null);
+  const anyTimedOutDuringDiscovery = discovered.some((d) => d.timedOut);
 
   if (!anyFound) {
+    if (anyTimedOutDuringDiscovery) {
+      for (const vp of discovered) {
+        walletProbes[vp.viewportName] = {
+          viewport: vp.viewportName,
+          status: vp.timedOut ? 'failed' : 'skipped',
+          triggerSelector: web3Config.walletTriggerSelector,
+          modalDetected: false,
+          newPageErrors: 0,
+          newConsoleErrors: 0,
+          notes: vp.timedOut
+            ? 'Wallet trigger discovery timed out before budget expired'
+            : 'No wallet trigger matched heuristic selectors',
+        };
+      }
+      return {
+        walletProbes,
+        explicitTriggerMissingEverywhere: false,
+        walletModalScreenshots,
+      };
+    }
+
     const explicitMissing = Boolean(web3Config.walletTriggerSelector);
     for (const vp of discovered) {
       walletProbes[vp.viewportName] = {
@@ -752,23 +983,37 @@ export async function probeWalletAcrossViewports(
     };
   }
 
-  // Step 2: At least 1 ok viewport has a visible button -> sibling ok viewports without it are `skipped`
+  // Step 2: Pre-seed default status for every viewport so partial completion is always preserved
   const modalWaitMs = options.modalWaitMs ?? 1500;
+  for (const vp of discovered) {
+    if (!vp.found) {
+      walletProbes[vp.viewportName] = {
+        viewport: vp.viewportName,
+        status: vp.timedOut ? 'failed' : 'skipped',
+        triggerSelector: web3Config.walletTriggerSelector,
+        modalDetected: false,
+        newPageErrors: 0,
+        newConsoleErrors: 0,
+        notes: vp.timedOut
+          ? 'Wallet trigger discovery timed out in this viewport'
+          : 'Not rendered or hidden in this viewport (covered by sibling viewport)',
+      };
+    } else {
+      walletProbes[vp.viewportName] = {
+        viewport: vp.viewportName,
+        status: 'failed',
+        triggerSelector: vp.found.selectorDesc,
+        modalDetected: false,
+        newPageErrors: 0,
+        newConsoleErrors: 0,
+        notes: 'Wallet probe timed out before completion',
+      };
+    }
+  }
 
   await Promise.all(
     discovered.map(async (vp) => {
-      if (!vp.found) {
-        walletProbes[vp.viewportName] = {
-          viewport: vp.viewportName,
-          status: 'skipped',
-          triggerSelector: web3Config.walletTriggerSelector,
-          modalDetected: false,
-          newPageErrors: 0,
-          newConsoleErrors: 0,
-          notes: 'Not rendered or hidden in this viewport (covered by sibling viewport)',
-        };
-        return;
-      }
+      if (!vp.found) return;
 
       let newPageErrors = 0;
       let newConsoleErrors = 0;
@@ -787,23 +1032,46 @@ export async function probeWalletAcrossViewports(
       vp.page.on('console', onConsole);
 
       let modalSelector: string | null = null;
+      let hitProbeTimeout = false;
+
       try {
-        await vp.found.locator.click({ timeout: 1200 });
-        const deadline = Date.now() + modalWaitMs;
-        while (Date.now() < deadline) {
-          modalSelector = await detectVisibleWalletModal(
-            vp.page,
-            web3Config.expectedWalletModalSelectors,
-          );
-          if (modalSelector) break;
-          await vp.page.waitForTimeout(90);
+        await markPreExistingVisibleModals(vp.page, web3Config.expectedWalletModalSelectors);
+
+        const clickBudget = Math.min(1100, Math.max(100, remainingMs() - 150));
+        if (remainingMs() <= 100 || options.signal?.aborted) {
+          hitProbeTimeout = true;
+        } else {
+          await vp.found.locator.click({ timeout: clickBudget });
+
+          const pollDeadline = Math.min(hardDeadline - 40, Date.now() + modalWaitMs);
+          while (Date.now() < pollDeadline && !options.signal?.aborted) {
+            modalSelector = await detectNewlyVisibleWalletModal(
+              vp.page,
+              web3Config.expectedWalletModalSelectors,
+            );
+            if (modalSelector) break;
+            const sleepStep = Math.min(85, pollDeadline - Date.now());
+            if (sleepStep <= 10) break;
+            await sleepWithSignal(sleepStep, options.signal ?? new AbortController().signal);
+          }
+
+          if (!modalSelector && (Date.now() >= hardDeadline - 60 || options.signal?.aborted)) {
+            hitProbeTimeout = true;
+          }
         }
 
-        if (modalSelector && options.outputDir) {
+        if (modalSelector && options.outputDir && remainingMs() > 140 && !options.signal?.aborted) {
           await mkdir(options.outputDir, { recursive: true });
           const fileName = `${vp.viewportName}-wallet-modal.jpg`;
+          const shotBudget = Math.min(700, Math.max(120, remainingMs() - 40));
           const buf = await vp.page
-            .screenshot({ type: 'jpeg', quality: 66, fullPage: false })
+            .screenshot({
+              type: 'jpeg',
+              quality: 66,
+              fullPage: false,
+              animations: 'disabled',
+              timeout: shotBudget,
+            })
             .catch(() => null);
           if (buf) {
             await writeFile(join(options.outputDir, fileName), buf);
@@ -811,6 +1079,8 @@ export async function probeWalletAcrossViewports(
           }
         }
       } catch (err) {
+        const msg = (err as Error)?.message ?? String(err);
+        const isTimeoutErr = /timeout/i.test(msg) || options.signal?.aborted || remainingMs() <= 50;
         walletProbes[vp.viewportName] = {
           viewport: vp.viewportName,
           status: 'failed',
@@ -818,7 +1088,9 @@ export async function probeWalletAcrossViewports(
           modalDetected: false,
           newPageErrors,
           newConsoleErrors,
-          notes: `Wallet trigger click failed: ${redactText((err as Error).message)}`,
+          notes: isTimeoutErr
+            ? `Wallet trigger click timed out: ${redactText(msg)}`
+            : `Wallet trigger click failed: ${redactText(msg)}`,
         };
         return;
       } finally {
@@ -842,7 +1114,9 @@ export async function probeWalletAcrossViewports(
             : newConsoleErrors > 0
               ? `Modal (${modalSelector}) opened with ${newConsoleErrors} console.error(s)`
               : `Modal (${modalSelector}) opened cleanly`
-          : `No wallet modal detected within ${modalWaitMs}ms`,
+          : hitProbeTimeout
+            ? 'Wallet probe timed out before modal was detected'
+            : `No new wallet modal detected within ${modalWaitMs}ms`,
       };
     }),
   );
