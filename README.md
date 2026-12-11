@@ -26,7 +26,15 @@ The offline demo intentionally contains layout and runtime faults. Red boxes ide
 
 ## Quick start
 
-**Requirements:** Node.js 22 or later and Google Chrome or Playwright Chromium. The npm package is not yet published; run from source:
+**Requirements:** Node.js 22 or later and Google Chrome or Playwright Chromium. Install from npm:
+
+```bash
+npm install -g dapp-guard
+preflight setup
+preflight check https://example.com --no-ai
+```
+
+For development or the offline demo, run from source:
 
 ```bash
 git clone https://github.com/imsoso/dapp-guard.git

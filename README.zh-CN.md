@@ -26,7 +26,15 @@
 
 ## 快速开始
 
-需要 Node.js 22 及以上版本，以及 Google Chrome 或 Playwright Chromium。npm 包尚未发布，先从源码运行：
+需要 Node.js 22 及以上版本，以及 Google Chrome 或 Playwright Chromium。通过 npm 安装：
+
+```bash
+npm install -g dapp-guard
+preflight setup
+preflight check https://example.com --no-ai --lang zh
+```
+
+开发或体验离线演示时可从源码运行：
 
 ```bash
 git clone https://github.com/imsoso/dapp-guard.git
