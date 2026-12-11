@@ -14,7 +14,8 @@
   "files": [
     "dist",
     "targets.example.json",
-    "README.md"
+    "README.md",
+    "docs"
   ],
   "scripts": {
     "preflight": "tsx src/cli.ts",
@@ -23,7 +24,8 @@
     "build": "tsup",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:unit": "vitest run tests/redact.test.ts tests/config.test.ts tests/demo-server.test.ts"
+    "test:unit": "vitest run tests/redact.test.ts tests/config.test.ts tests/demo-server.test.ts",
+    "prepack": "npm run build"
   },
   "dependencies": {
     "commander": "^12.1.0",
@@ -40,5 +42,13 @@
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/imsoso/dapp-guard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/imsoso/dapp-guard/issues"
+  },
+  "homepage": "https://github.com/imsoso/dapp-guard#readme"
 }

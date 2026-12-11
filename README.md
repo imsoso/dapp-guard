@@ -10,7 +10,19 @@ See [docs/prd-tech-spec.md](./docs/prd-tech-spec.md) for the full PRD, technical
 - **Node.js `>= 22.0.0`** (Node 22 LTS / 24 LTS)
 - Chromium via `npm run preflight -- setup` (`npx preflight setup`) or local Google Chrome
 
-## Quick Start
+## Install and inspect a site
+
+The npm package is not yet published. After publication, install and run it with:
+
+```bash
+npm install -g dapp-guard
+preflight setup
+preflight check https://example.com --no-ai
+```
+
+Run `preflight --help` for options. Use `preflight init` to create a configuration for batch checks.
+
+## Development and offline demo
 
 ```bash
 # Install dependencies
@@ -46,5 +58,5 @@ npm run preflight -- run -c targets.json --strict
 ## Exit Codes
 
 - `0`: Completed normally (when `--strict` is off and `INCONCLUSIVE` occurs, exits `0` with a highlighted warning banner).
-- `1`: CLI flag conflict (e.g., `--no-ai --ai-vision`), config validation failure, host error, or missing Chromium (`Run "pnpm preflight setup" first`).
+- `1`: CLI flag conflict (e.g., `--no-ai --ai-vision`), config validation failure, host error, or missing Chromium (`Run "preflight setup" first`).
 - `2`: Gate failure under `--strict` when any target verdict is `BLOCK` or `INCONCLUSIVE`.
