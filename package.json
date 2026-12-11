@@ -15,7 +15,9 @@
     "dist",
     "targets.example.json",
     "README.md",
-    "docs"
+    "docs",
+    "README.zh-CN.md",
+    "CONTRIBUTING.md"
   ],
   "scripts": {
     "preflight": "tsx src/cli.ts",
@@ -50,5 +52,25 @@
   "bugs": {
     "url": "https://github.com/imsoso/dapp-guard/issues"
   },
-  "homepage": "https://github.com/imsoso/dapp-guard#readme"
+  "homepage": "https://github.com/imsoso/dapp-guard#readme",
+  "keywords": [
+    "web3",
+    "dapp",
+    "dapp-testing",
+    "website-testing",
+    "site-inspection",
+    "preflight",
+    "cli",
+    "playwright",
+    "browser-automation",
+    "responsive-design",
+    "visual-testing",
+    "broken-links",
+    "json-rpc",
+    "ethereum",
+    "wallet",
+    "saas",
+    "website-monitoring",
+    "javascript"
+  ]
 }
